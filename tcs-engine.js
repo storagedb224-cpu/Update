@@ -1,6 +1,6 @@
 // =========================================================
 // RWA SKY PORTAL - EXACT TCS CBT MOCK TEST ENGINE (tcs-engine.js)
-// Matches Screenshot 4 (Start + Optional Selector) & Screenshot 5 (Live CBT UI)
+// Upgraded for RWA v1 API (.bin Questions JSON + cmsSectionId + 0 Neg Marks)
 // =========================================================
 
 (function injectExactTcsStyles() {
@@ -8,7 +8,6 @@
     const st = document.createElement("style");
     st.id = "tcs-exact-fix-styles";
     st.innerHTML = `
-        /* Fix parent transform breaking position:fixed (Removes blue border on left/top) */
         #slideTestAttempt,
         #slideTestAttempt.active-slide {
             animation: none !important;
@@ -31,7 +30,6 @@
             overflow: hidden;
         }
 
-        /* STEP 1: START SCREEN EXACT MATCH (Screenshot 4) */
         #start-screen {
             background: #555555 !important;
             display: flex;
@@ -167,7 +165,6 @@
             cursor: pointer !important;
         }
 
-        /* STEP 2: LIVE TEST SCREEN EXACT MATCH (Screenshot 5) */
         #live-test-screen .tcs-q-badge {
             background: #757575 !important;
             color: #ffffff !important;
@@ -239,12 +236,12 @@ let tcsState = {
     activeTestKey: null,
     testMeta: null,
     rawAllQuestions: [],
-    allParsedSections: [],      // Every section found in JSON (Compulsory + All Optionals)
-    selectedOptionalByGroup: {}, // e.g. { "A": "sec_212" }
-    activeSections: [],         // Only Compulsory + Chosen Optional sections
-    questions: [],              // Active questions for the live test (e.g. 80 Qs)
+    allParsedSections: [],
+    selectedOptionalByGroup: {},
+    activeSections: [],
+    questions: [],
     currentQIdx: 0,
-    responses: {},              // idx -> { chosenOption, status, timeSpent }
+    responses: {},
     activeSectionIndex: 0,
     timerInterval: null,
     secondsLeft: 0,
@@ -258,7 +255,7 @@ let tcsState = {
 };
 
 // =========================================================
-// SMART RWA SUBJECT & OPTIONAL DETECTOR
+// HELPERS: MARKS, OPTIONS, HTML & SUBJECT DETECTION
 // =========================================================
 const RWA_KNOWN_SECTION_IDS = {
     "206": "General Awareness",
@@ -271,10 +268,16 @@ const RWA_KNOWN_SECTION_IDS = {
     "213": "Hindi",
     "215": "Basic Law/Constitution/General Knowledge",
     "222": "Numerical & Mental Ability Test",
+    "223": "Mental Aptitude/Intelligence/Reasoning",
     "234": "Chemistry",
-    "223": "Mental Aptitude/Intelligence/Reasoning"
-    
+    "337": "Reasoning"
 };
+
+function parseMarksSafe(val, fallback) {
+    if (val === 0 || val === "0" || val === "0.0" || val === "0.00") return 0;
+    const n = parseFloat(val);
+    return Number.isFinite(n) ? n : fallback;
+}
 
 function stripHtmlText(html) {
     if (!html) return "";
@@ -286,16 +289,34 @@ function stripHtmlText(html) {
         .trim();
 }
 
+function hasRealOptionContent(optHtml) {
+    if (!optHtml) return false;
+    return stripHtmlText(optHtml).length > 0 || /<img\b/i.test(String(optHtml));
+}
+
 function cleanQuestionHtml(rawHtml) {
     if (!rawHtml) return "";
     return String(rawHtml)
+        .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+        .replace(/<\/?(html|head|body)[^>]*>/gi, "")
         .replace(/font-size:\s*\d+(\.\d+)?(pt|px)/gi, "")
-        .replace(/<p>\s*(&nbsp;|\s)*\s*<\/p>/gi, "");
+        .replace(/page-break-before:\s*always;?/gi, "")
+        .replace(/<p[^>]*>\s*(&nbsp;|\s)*\s*<\/p>/gi, "")
+        .trim();
+}
+
+function buildOptionsArray(q) {
+    return [
+        { id: "1", text: q.option_1 || q.opt1 },
+        { id: "2", text: q.option_2 || q.opt2 },
+        { id: "3", text: q.option_3 || q.opt3 },
+        { id: "4", text: q.option_4 || q.opt4 },
+        hasRealOptionContent(q.option_5) ? { id: "5", text: q.option_5 } : null
+    ].filter(Boolean);
 }
 
 function detectSmartSubjectName(secId, questionsList, rawLabel) {
     const cleanRaw = String(rawLabel || "").trim();
-    // If JSON already has a real descriptive subject name (not "Section 208" or just digits)
     if (
         cleanRaw &&
         !/^section\s*\d+$/i.test(cleanRaw) &&
@@ -309,7 +330,6 @@ function detectSmartSubjectName(secId, questionsList, rawLabel) {
 
     const idStr = String(secId || "").trim();
 
-    // Combine sample text from questions in this section
     let combinedText = "";
     const sampleCount = Math.min(questionsList.length, 25);
     for (let i = 0; i < sampleCount; i++) {
@@ -322,13 +342,11 @@ function detectSmartSubjectName(secId, questionsList, rawLabel) {
     }
     const lower = combinedText.toLowerCase();
 
-    // Count Devanagari vs Latin characters
     const devMatches = combinedText.match(/[\u0900-\u097F]/g) || [];
     const latMatches = combinedText.match(/[a-zA-Z]/g) || [];
     const devCount = devMatches.length;
     const latCount = latMatches.length;
 
-    // 1. Check English Language Section
     const engKeywords = [
         "synonym", "antonym", "idiom", "misspelt", "correctly spelt", "grammatical error",
         "passive voice", "active voice", "indirect speech", "direct speech", "one word substitution",
@@ -340,7 +358,6 @@ function detectSmartSubjectName(secId, questionsList, rawLabel) {
     else if (devCount < latCount * 0.03 && latCount > 200) engHits += 4;
     if (idStr === "212" || idStr === "207" || idStr === "210") engHits += 3;
 
-    // 2. Check Hindi Language Section
     const hindiKeywords = [
         "विलोम", "पर्यायवाची", "मुहावरा", "मुहावरे", "वर्तनी", "वाक्यांश", "संधि", "समास",
         "तत्सम", "तद्भव", "उपसर्ग", "प्रत्यय", "गद्यांश", "रिक्त स्थान", "एकार्थी", "अनेकार्थी",
@@ -353,7 +370,6 @@ function detectSmartSubjectName(secId, questionsList, rawLabel) {
     if (engHits >= 5 && engHits > hindiHits) return "English";
     if (hindiHits >= 4 && hindiHits >= engHits) return "Hindi";
 
-    // 3. Score Reasoning, Mathematics, General Awareness, Computer
     const reasoningKeywords = [
         "जिस प्रकार", "उसी प्रकार", "संबंधित है", "श्रृंखला", "कूट भाषा", "कूटबद्ध", "दर्पण", "पासा",
         "कथन", "निष्कर्ष", "असंगत", "विषम", "आकृति", "कागज", "मोड़", "बैठे हैं", "दिशा", "रक्त संबंध",
@@ -374,7 +390,7 @@ function detectSmartSubjectName(secId, questionsList, rawLabel) {
         "ms word", "ms excel", "ctrl +", "shortcut key", "कंप्यूटर", "मेमोरी", "सॉफ्टवेयर", "इंटरनेट", "ब्राउज़र", "cpu"
     ];
 
-    let rScore = (idStr === "208") ? 5 : 0;
+    let rScore = (idStr === "208" || idStr === "337") ? 5 : 0;
     let mScore = (idStr === "209") ? 5 : 0;
     let gScore = (idStr === "206") ? 5 : 0;
     let cScore = (idStr === "211") ? 5 : 0;
@@ -400,11 +416,14 @@ function detectSmartSubjectName(secId, questionsList, rawLabel) {
 }
 
 // =========================================================
-// LAUNCH TEST & FETCH QUESTIONS / SECTIONS
+// LAUNCH TEST & FETCH QUESTIONS (.bin / .json VIA PROXY)
 // =========================================================
 window.launchTcsCbtEngine = async function(tKey) {
     const t = state.testMap[tKey];
     if (!t) return;
+
+    if (tcsState.timerInterval) clearInterval(tcsState.timerInterval);
+    window.tcsTimerInterval = null;
 
     tcsState.activeTestKey = tKey;
     tcsState.testMeta = t;
@@ -416,7 +435,6 @@ window.launchTcsCbtEngine = async function(tKey) {
 
     showSlide("slideTestAttempt");
 
-    // Show Only Start Screen
     document.getElementById("start-screen").classList.remove("tcs-hidden");
     document.getElementById("live-test-screen").classList.add("tcs-hidden");
     document.getElementById("submit-screen").classList.add("tcs-hidden");
@@ -428,57 +446,60 @@ window.launchTcsCbtEngine = async function(tKey) {
     const subContainer = document.getElementById("subjects-selection-container");
     subContainer.innerHTML = `<div style="text-align:center; padding:18px; font-weight:700; color:#475569;">🔄 Loading Test Subjects & Questions...</div>`;
 
-    // 1. Fetch Questions JSON
     let rawQUrl = t.test_questions_url || t.questions_url || "";
     if (rawQUrl) rawQUrl = rawQUrl.replace(/\\\//g, "/");
 
     let loadedQuestions = [];
     if (rawQUrl) {
+        const parsePayload = (json) => {
+            if (Array.isArray(json)) return json;
+            if (json && Array.isArray(json.data)) return json.data;
+            if (json && Array.isArray(json.questions)) return json.questions;
+            return [];
+        };
+
         try {
-            const res = await fetch(rawQUrl);
+            const fetchUrl = rawQUrl.includes("rojgarwithankit.co.in")
+                ? (WORKER_RAW_PROXY + encodeURIComponent(rawQUrl))
+                : rawQUrl;
+            const res = await fetch(fetchUrl);
             const json = await res.json();
-            if (Array.isArray(json)) loadedQuestions = json;
-            else if (json.data && Array.isArray(json.data)) loadedQuestions = json.data;
-            else if (json.questions && Array.isArray(json.questions)) loadedQuestions = json.questions;
+            loadedQuestions = parsePayload(json);
         } catch {
             try {
                 const proxyRes = await fetch(WORKER_RAW_PROXY + encodeURIComponent(rawQUrl));
                 const proxyJson = await proxyRes.json();
-                if (Array.isArray(proxyJson)) loadedQuestions = proxyJson;
-                else if (proxyJson.data && Array.isArray(proxyJson.data)) loadedQuestions = proxyJson.data;
+                loadedQuestions = parsePayload(proxyJson);
             } catch {}
         }
     }
 
-    // 2. Also check if testMeta has a sections metadata URL
+    // Map exact sections from new server API (cmsSectionId & id -> title)
     let externalSecMap = {};
-    let rawSecUrl = t.test_sections_url || t.test_section_url || t.section_url || "";
-    if (rawSecUrl) {
-        rawSecUrl = rawSecUrl.replace(/\\\//g, "/");
-        try {
-            const sRes = await fetch(rawSecUrl);
-            const sJson = await sRes.json();
-            const sArr = Array.isArray(sJson) ? sJson : (sJson.data || []);
-            sArr.forEach(s => {
-                const sid = String(s.id || s.section_id || s.part_id || "");
-                if (sid) {
-                    externalSecMap[sid] = {
-                        name: s.title || s.section_title || s.name || s.part_title || "",
-                        isOptional: String(s.is_optional || s.optional || "0") === "1",
-                        optGroup: s.optional_group || "A"
-                    };
-                }
-            });
-        } catch {}
+    if (Array.isArray(t.apiSections)) {
+        t.apiSections.forEach(s => {
+            const entry = {
+                name: s.title || s.name || "",
+                isOptional: Boolean(s.optional || s.is_optional),
+                optGroup: s.optionalGroup || "A"
+            };
+            if (s.cmsSectionId) externalSecMap[String(s.cmsSectionId)] = entry;
+            if (s.id) externalSecMap[String(s.id)] = entry;
+        });
     }
 
     if (!loadedQuestions || loadedQuestions.length === 0) {
-        loadedQuestions = DB.fallbackCbtQuestions;
+        loadedQuestions = (typeof DB !== "undefined" && Array.isArray(DB.fallbackCbtQuestions))
+            ? DB.fallbackCbtQuestions
+            : [];
+    }
+
+    if (loadedQuestions.length === 0) {
+        subContainer.innerHTML = `<div style="text-align:center; padding:18px; font-weight:800; color:#c62828;">❌ Is test ke questions load nahi ho paye.</div>`;
+        return;
     }
 
     tcsState.rawAllQuestions = loadedQuestions;
-
-    // 3. Build Sections, Detect Real Subject Names & Optional Groups
     prepareAllSectionsAndRenderStart(externalSecMap);
 };
 
@@ -500,8 +521,6 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
     });
 
     const parsedSections = [];
-    const usedNamesCount = {};
-
     groupMap.forEach((secObj, secId) => {
         const ext = externalSecMap[secId] || {};
         const detectedName = detectSmartSubjectName(
@@ -510,23 +529,16 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
             ext.name || secObj.rawLabel
         );
 
-        let finalName = detectedName;
-        if (usedNamesCount[finalName]) {
-            usedNamesCount[finalName]++;
-        } else {
-            usedNamesCount[finalName] = 1;
-        }
-
         const isLangSubject = (
-            finalName === "English" ||
-            finalName === "Hindi" ||
-            finalName === "Marathi" ||
-            finalName === "Bengali"
+            detectedName === "English" ||
+            detectedName === "Hindi" ||
+            detectedName === "Marathi" ||
+            detectedName === "Bengali"
         );
 
         parsedSections.push({
             secId: secId,
-            name: finalName,
+            name: detectedName,
             questions: secObj.questions,
             isExplicitOptional: Boolean(ext.isOptional || secObj.isExplicitOptional),
             isLangSubject: isLangSubject,
@@ -535,11 +547,11 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
         });
     });
 
-    // Determine if Optional Subject Selection should be enabled
-    // Case A: Explicitly marked optional in JSON
-    // Case B: Test has BOTH English and Hindi (or multiple language sections) AND either show_sectionselector=="1" or 5+ sections or marks indicate 1 optional section
     const langSections = parsedSections.filter(s => s.isLangSubject);
-    const firstQPosMarks = parseFloat((tcsState.rawAllQuestions[0] && tcsState.rawAllQuestions[0].positive_marks) || 2) || 2;
+    const firstQPosMarks = parseMarksSafe(
+        tcsState.rawAllQuestions[0] && tcsState.rawAllQuestions[0].positive_marks,
+        parseMarksSafe(t.positive_marks, 2)
+    ) || 2;
     const expectedActiveQs = t.marks ? Math.round(parseFloat(t.marks) / firstQPosMarks) : 0;
 
     const shouldEnableLangOptional = (
@@ -558,10 +570,10 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
         }
     });
 
-    // Sort compulsory sections in clean TCS order (General Awareness, General Intelligence and Reasoning, Mathematics)
     const fixedOrderPriority = {
         "General Awareness": 1,
         "General Intelligence and Reasoning": 2,
+        "Reasoning": 2,
         "Mathematics": 3
     };
     const optionalOrderPriority = {
@@ -579,7 +591,6 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
 
     tcsState.allParsedSections = [...fixedSecs, ...optionalSecs];
 
-    // Default select first optional subject (e.g. English) in Group A
     if (optionalSecs.length > 0 && !tcsState.selectedOptionalByGroup["A"]) {
         tcsState.selectedOptionalByGroup["A"] = optionalSecs[0].secId;
     }
@@ -624,15 +635,25 @@ function renderStartScreenUI() {
 
     container.innerHTML = html;
 
-    // Calculate Active Questions, Time & Marks dynamically (e.g. 80 Qs, 60 mins, 160 Marks)
     const activeSecs = getActiveChosenSections();
+    const defaultPos = parseMarksSafe(t.positive_marks, 2);
+    const defaultNeg = parseMarksSafe(t.negative_marks, 0);
+
     let totalActiveQs = 0;
     let totalActiveMarks = 0;
+    let samplePos = defaultPos;
+    let sampleNeg = defaultNeg;
 
     activeSecs.forEach(sec => {
         totalActiveQs += sec.questions.length;
-        sec.questions.forEach(q => {
-            totalActiveMarks += parseFloat(q.positive_marks || 2.0);
+        sec.questions.forEach((q, idx) => {
+            const p = parseMarksSafe(q.positive_marks, defaultPos);
+            const n = parseMarksSafe(q.negative_marks, defaultNeg);
+            if (idx === 0) {
+                samplePos = p;
+                sampleNeg = n;
+            }
+            totalActiveMarks += p;
         });
     });
 
@@ -654,11 +675,12 @@ function renderStartScreenUI() {
             <div class="start-info"><span>Total Questions:</span> <span id="stat-qs">${totalActiveQs}</span></div>
             <div class="start-info"><span>Total Time:</span> <span id="stat-time">${totalMins} mins</span></div>
             <div class="start-info"><span>Maximum Marks:</span> <span id="stat-marks">${Math.round(totalActiveMarks)}</span></div>
+            <div class="start-info"><span>Marking Scheme:</span> <span id="stat-marking">+${samplePos} / -${sampleNeg}</span></div>
         `;
     }
 
     const startBtn = document.getElementById("tcs-start-btn");
-    if (startBtn) startBtn.textContent = "Start Test";
+    if (startBtn) startBtn.textContent = "Start Test ➔";
 }
 
 window.selectOptionalSubject = function(groupKey, secId) {
@@ -681,7 +703,6 @@ window.startTest = function() {
     const t = tcsState.testMeta || {};
     const chosenSecs = getActiveChosenSections();
 
-    // Build flat active questions array (1..80) and section mappings
     const flatQuestions = [];
     tcsState.activeSections = chosenSecs.map(sec => {
         const mappedQs = sec.questions.map(q => {
@@ -702,7 +723,6 @@ window.startTest = function() {
     tcsState.currentQIdx = 0;
     tcsState.activeSectionIndex = 0;
 
-    // Setup Timing (Overall or Sectional like 15+15+15+15)
     const tStr = String(t.time || "60").trim();
     if (tStr.includes("+")) {
         const parts = tStr.split("+").map(n => (parseInt(n.trim()) || 15) * 60);
@@ -721,6 +741,9 @@ window.startTest = function() {
 
     const fSecInfo = document.getElementById("tcs-footer-sec-info");
     if (fSecInfo) fSecInfo.textContent = "";
+
+    const timerEl = document.getElementById("tcs-timer-display");
+    if (timerEl) timerEl.textContent = formatHHMMSS(tcsState.secondsLeft);
 
     renderTcsTabs();
     loadQuestion(0);
@@ -745,7 +768,6 @@ function startTcsTimer() {
     tcsState.timerInterval = setInterval(() => {
         if (tcsState.isSubmitted) return;
 
-        // 1. Increment Per-Question Time Spent (00:04 in Screenshot 5)
         const curIdx = tcsState.currentQIdx;
         if (!tcsState.responses[curIdx]) {
             tcsState.responses[curIdx] = { status: "unattempted", chosenOption: null, timeSpent: 0 };
@@ -757,10 +779,8 @@ function startTcsTimer() {
             qTimeEl.textContent = formatMMSS(tcsState.responses[curIdx].timeSpent);
         }
 
-        // 2. Decrement Main / Sectional Countdown Timer
         if (tcsState.secondsLeft <= 0) {
             if (tcsState.isSectionalTiming && tcsState.activeSectionIndex < tcsState.activeSections.length - 1) {
-                // Auto move to next section when sectional timer expires
                 tcsState.activeSectionIndex++;
                 tcsState.secondsLeft = tcsState.sectionSecondsLeft[tcsState.activeSectionIndex];
                 renderTcsTabs();
@@ -769,6 +789,7 @@ function startTcsTimer() {
                 return;
             }
             clearInterval(tcsState.timerInterval);
+            window.tcsTimerInterval = null;
             submitTest();
             return;
         }
@@ -781,6 +802,7 @@ function startTcsTimer() {
         const timerEl = document.getElementById("tcs-timer-display");
         if (timerEl) timerEl.textContent = formatHHMMSS(tcsState.secondsLeft);
     }, 1000);
+    window.tcsTimerInterval = tcsState.timerInterval;
 }
 
 function renderTcsTabs() {
@@ -813,12 +835,10 @@ function loadQuestion(globalIdx) {
     const q = tcsState.questions[globalIdx];
     if (!q) return;
 
-    // Ensure response entry exists for per-question timer
     if (!tcsState.responses[globalIdx]) {
         tcsState.responses[globalIdx] = { status: "unattempted", chosenOption: null, timeSpent: 0 };
     }
 
-    // Sync active section tab
     let foundSecIdx = tcsState.activeSectionIndex;
     tcsState.activeSections.forEach((sec, sIdx) => {
         if (sec.questions.some(sq => sq.originalIndex === globalIdx)) {
@@ -834,41 +854,32 @@ function loadQuestion(globalIdx) {
     }
     renderTcsTabs();
 
-    // Update Question Number & Per-Question Timer (Screenshot 5 match)
     document.getElementById("tcs-q-num").textContent = globalIdx + 1;
     const qTimeEl = document.getElementById("tcs-q-time");
     if (qTimeEl) {
         qTimeEl.textContent = formatMMSS(tcsState.responses[globalIdx].timeSpent || 0);
     }
 
-    // Format positive/negative marks cleanly (+2, -0.25)
-    const posNum = parseFloat(q.positive_marks || 2);
-    const negNum = parseFloat(q.negative_marks || 0.25);
+    const metaDefPos = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.positive_marks, 2);
+    const metaDefNeg = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.negative_marks, 0);
+    const posNum = parseMarksSafe(q.positive_marks, metaDefPos);
+    const negNum = parseMarksSafe(q.negative_marks, metaDefNeg);
     document.getElementById("tcs-live-pos").textContent = `+${Number.isInteger(posNum) ? posNum : posNum.toFixed(2)}`;
     document.getElementById("tcs-live-neg").textContent = `-${Number.isInteger(negNum) ? negNum : negNum}`;
 
-    // Question Text
     const qTxtBox = document.getElementById("tcs-q-text");
     const rawQHtml = (tcsState.lang === "hi" && (q.question_hi || q.question_hindi))
         ? (q.question_hi || q.question_hindi)
         : (q.question || q.question_text || "");
     qTxtBox.innerHTML = cleanQuestionHtml(rawQHtml);
 
-    // Options with A., B., C., D. labels (Screenshot 5 match)
     const optBox = document.getElementById("tcs-options-container");
     optBox.innerHTML = "";
 
     const resp = tcsState.responses[globalIdx] || {};
     const chosen = resp.chosenOption;
     const letters = ["A", "B", "C", "D", "E"];
-
-    const opts = [
-        { id: "1", text: q.option_1 || q.opt1 },
-        { id: "2", text: q.option_2 || q.opt2 },
-        { id: "3", text: q.option_3 || q.opt3 },
-        { id: "4", text: q.option_4 || q.opt4 },
-        q.option_5 ? { id: "5", text: q.option_5 } : null
-    ].filter(Boolean);
+    const opts = buildOptionsArray(q);
 
     opts.forEach((opt, oIdx) => {
         const isSel = String(chosen) === String(opt.id);
@@ -900,11 +911,7 @@ window.selectTcsOption = function(optId) {
 window.saveAndNext = function() {
     const idx = tcsState.currentQIdx;
     const cur = tcsState.responses[idx] || { timeSpent: 0 };
-    if (cur.chosenOption) {
-        cur.status = "attempted";
-    } else {
-        cur.status = "unattempted";
-    }
+    cur.status = cur.chosenOption ? "attempted" : "unattempted";
     tcsState.responses[idx] = cur;
     nextQuestion();
 };
@@ -1069,19 +1076,23 @@ window.closeSubmit = function() {
 // =========================================================
 window.submitTest = function() {
     if (tcsState.timerInterval) clearInterval(tcsState.timerInterval);
+    window.tcsTimerInterval = null;
     tcsState.isSubmitted = true;
 
     document.getElementById("submit-screen").classList.add("tcs-hidden");
     document.getElementById("live-test-screen").classList.add("tcs-hidden");
     document.getElementById("analysis-screen").classList.remove("tcs-hidden");
 
+    const metaDefPos = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.positive_marks, 2);
+    const metaDefNeg = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.negative_marks, 0);
+
     let correct = 0, incorrect = 0, unattempted = 0, score = 0;
     let timeCorr = 0, timeInc = 0, timeUna = 0;
     let maxMarks = 0;
 
     tcsState.questions.forEach((q, i) => {
-        const pos = parseFloat(q.positive_marks || 2.0);
-        const neg = parseFloat(q.negative_marks || 0.25);
+        const pos = parseMarksSafe(q.positive_marks, metaDefPos);
+        const neg = parseMarksSafe(q.negative_marks, metaDefNeg);
         maxMarks += pos;
 
         const r = tcsState.responses[i] || {};
@@ -1114,7 +1125,6 @@ window.submitTest = function() {
     document.getElementById("res-rank").textContent = score >= maxMarks * 0.75 ? "#12" : "#148";
     document.getElementById("res-perc").textContent = `${Math.min(99.8, Math.max(15, (score / (maxMarks || 1)) * 100 + 12)).toFixed(1)}%`;
 
-    // Comparison Table
     document.getElementById("cmp-score").textContent = score;
     document.getElementById("cmp-top").textContent = (maxMarks * 0.88).toFixed(1);
     document.getElementById("cmp-avg").textContent = (maxMarks * 0.48).toFixed(1);
@@ -1126,7 +1136,6 @@ window.submitTest = function() {
     document.getElementById("cmp-top-w").textContent = Math.round(tcsState.questions.length * 0.04);
     document.getElementById("cmp-avg-w").textContent = Math.round(tcsState.questions.length * 0.18);
 
-    // Donut Chart
     const totalQ = tcsState.questions.length || 1;
     const cDeg = (correct / totalQ) * 360;
     const wDeg = cDeg + (incorrect / totalQ) * 360;
@@ -1135,12 +1144,10 @@ window.submitTest = function() {
         donut.style.background = `conic-gradient(#4caf50 0deg ${cDeg}deg, #e53935 ${cDeg}deg ${wDeg}deg, #5c6bc0 ${wDeg}deg 360deg)`;
     }
 
-    // Time Stats Box
     document.getElementById("ts-box-corr").innerHTML = `Correct<br>${formatMMSS(timeCorr)}`;
     document.getElementById("ts-box-una").innerHTML = `Unattempted: ${formatMMSS(timeUna)}`;
     document.getElementById("ts-box-inc").innerHTML = `Incorrect<br>${formatMMSS(timeInc)}`;
 
-    // Remark Banner
     const rem = document.getElementById("dynamic-remark");
     if (rem) {
         rem.style.display = "block";
@@ -1156,7 +1163,6 @@ window.submitTest = function() {
         }
     }
 
-    // Section-wise Analysis Cards
     const sCont = document.getElementById("analysis-sections-container");
     sCont.innerHTML = "";
     tcsState.activeSections.forEach(sec => {
@@ -1166,8 +1172,8 @@ window.submitTest = function() {
         sec.questions.forEach(sq => {
             const r = tcsState.responses[sq.originalIndex] || {};
             const ans = String(sq.answer || sq.correct_option || "1").trim();
-            const pos = parseFloat(sq.positive_marks || 2.0);
-            const neg = parseFloat(sq.negative_marks || 0.25);
+            const pos = parseMarksSafe(sq.positive_marks, metaDefPos);
+            const neg = parseMarksSafe(sq.negative_marks, metaDefNeg);
             const sp = r.timeSpent || 0;
 
             if (!r.chosenOption) {
@@ -1206,6 +1212,7 @@ window.reAttemptTcsTest = function() {
 
 window.exitTcsTest = function() {
     if (tcsState.timerInterval) clearInterval(tcsState.timerInterval);
+    window.tcsTimerInterval = null;
     showSlide("slideExplorer");
 };
 
@@ -1306,14 +1313,7 @@ function renderFullSolutionContent(idx) {
     const optBox = document.getElementById("fs-options-container");
     optBox.innerHTML = "";
     const letters = ["A", "B", "C", "D", "E"];
-
-    const opts = [
-        { id: "1", text: q.option_1 || q.opt1 },
-        { id: "2", text: q.option_2 || q.opt2 },
-        { id: "3", text: q.option_3 || q.opt3 },
-        { id: "4", text: q.option_4 || q.opt4 },
-        q.option_5 ? { id: "5", text: q.option_5 } : null
-    ].filter(Boolean);
+    const opts = buildOptionsArray(q);
 
     opts.forEach((opt, oIdx) => {
         const isCorrectOpt = String(opt.id) === correctAns;
