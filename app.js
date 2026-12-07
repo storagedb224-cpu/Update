@@ -1,6 +1,7 @@
 // =========================================================
-// RWA SKY PORTAL - MASTER ENGINE, AUTH, PROFILE & BATCHES (app.js)
-// 100% CORS-Free via Cloudflare Worker (/api?url=...)
+// RWA SKY PORTAL - MASTER ENGINE (app.js)
+// 100% Upgraded for api-prod.rojgarwithankit.co.in (v1 API)
+// Worker: https://wild-surf-3c1b.miniappr22.workers.dev
 // =========================================================
 
 const BOT_API_BASE = "https://rwaweb-hp11.onrender.com";
@@ -10,13 +11,23 @@ const WORKER_RAW_PROXY = `${WORKER_BASE}/proxy?url=`;
 
 const API_BASE = "https://api-prod.rojgarwithankit.co.in";
 const WEB_AUTH_BASE = "https://rojgarwithankit.co.in";
-const LEGACY_API_BASE = "https://rozgarapinew.teachx.in";
+const PDF_VIEWER_BASE = "https://pdf-viewer.project-forge.xyz/index.html";
 const AES_KEY = CryptoJS.enc.Utf8.parse("638udh3829162018");
+
+const STORAGE_TOKENS_KEY = "rwa_user_tokens_v3";
+const STORAGE_PROFILE_KEY = "rwa_user_profile_v3";
+const STORAGE_COOKIES_KEY = "rwa_session_cookies_v3";
+
+// Auto-clear old dead TeachX v2 tokens so 530 errors never happen
+localStorage.removeItem("rwa_user_tokens_v2");
+localStorage.removeItem("rwa_user_profile_v2");
 
 // =====================================================
 // GLOBAL CACHE & SESSION STATE
 // =====================================================
 let globalPaidBatchesCache = null;
+let cachedCloudTokens = null;
+let cachedCloudTokensAt = 0;
 let pendingOtpRequestId = "";
 let pendingOtpPhone = "";
 
@@ -24,6 +35,7 @@ window.forceAppRefresh = function() {
     const btn = document.querySelector("button[onclick='forceAppRefresh()']");
     if (btn) btn.innerHTML = "🔄 Refreshing...";
     globalPaidBatchesCache = null;
+    cachedCloudTokens = null;
     setTimeout(() => window.location.reload(true), 400);
 };
 
@@ -33,7 +45,7 @@ window.forceAppRefresh = function() {
 function getStoredRwaCookies() {
     const baseCookie = "base_url=https%3A%2F%2Frozgarapinew.teachx.in%2F";
     try {
-        const raw = localStorage.getItem("rwa_session_cookies_v3");
+        const raw = localStorage.getItem(STORAGE_COOKIES_KEY);
         if (!raw) return baseCookie;
         const map = JSON.parse(raw);
         if (!map.base_url) map.base_url = "https%3A%2F%2Frozgarapinew.teachx.in%2F";
@@ -46,7 +58,7 @@ function getStoredRwaCookies() {
 function saveRwaCookiesFromHeader(cookieHeaderStr) {
     if (!cookieHeaderStr) return;
     try {
-        const existing = JSON.parse(localStorage.getItem("rwa_session_cookies_v3") || "{}");
+        const existing = JSON.parse(localStorage.getItem(STORAGE_COOKIES_KEY) || "{}");
         cookieHeaderStr.split(";").forEach(pair => {
             const idx = pair.indexOf("=");
             if (idx > 0) {
@@ -55,16 +67,16 @@ function saveRwaCookiesFromHeader(cookieHeaderStr) {
                 if (k && v) existing[k] = v;
             }
         });
-        localStorage.setItem("rwa_session_cookies_v3", JSON.stringify(existing));
+        localStorage.setItem(STORAGE_COOKIES_KEY, JSON.stringify(existing));
     } catch {}
 }
 
 function clearStoredRwaCookies() {
-    localStorage.removeItem("rwa_session_cookies_v3");
+    localStorage.removeItem(STORAGE_COOKIES_KEY);
 }
 
 // =====================================================
-// DEVICE ID & JWT DECODER (NEW + LEGACY SUPPORT)
+// DEVICE ID & JWT DECODER (NEW SERVER v1)
 // =====================================================
 function generateUUIDv4() {
     if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -127,11 +139,17 @@ function extractDidFromJwt(jwtStr) {
 
 function isNewServerJwt(jwtStr) {
     const payload = decodeJwtPayload(jwtStr);
-    if (!payload) return true;
+    if (!payload) return false;
     return Boolean(payload.sub || payload.did || payload.sid);
 }
 
-function buildNewApiHeaders(tokenObj, includeJsonContentType = false, includeCookies = false) {
+function isJwtExpired(jwtStr) {
+    const payload = decodeJwtPayload(jwtStr);
+    if (!payload || !payload.exp) return false;
+    return Date.now() >= Number(payload.exp) * 1000;
+}
+
+function buildNewApiHeaders(tokenObj, includeJsonContentType = false, includeCookies = false, extraHeaders = {}) {
     const rawTok = tokenObj && tokenObj.token ? cleanRawToken(tokenObj.token) : "";
     const did = rawTok ? extractDidFromJwt(rawTok) : getPersistentDeviceId();
     const headers = {
@@ -142,30 +160,24 @@ function buildNewApiHeaders(tokenObj, includeJsonContentType = false, includeCoo
         "x-os-version": "Android 13",
         "x-device-model": "Chrome 126",
         "x-app-version": "0.1.0",
-        "x-app-build": "web"
+        "x-app-build": "web",
+        ...extraHeaders
     };
-    if (includeJsonContentType) {
-        headers["Content-Type"] = "application/json";
-    }
-    if (rawTok) {
-        headers["Authorization"] = `Bearer ${rawTok}`;
-    }
-    if (includeCookies) {
-        headers["x-rwa-cookie"] = getStoredRwaCookies();
-    }
+    if (includeJsonContentType) headers["Content-Type"] = "application/json";
+    if (rawTok) headers["Authorization"] = `Bearer ${rawTok}`;
+    if (includeCookies) headers["x-rwa-cookie"] = getStoredRwaCookies();
     return headers;
 }
 
 function getUserSavedTokens() {
     try {
-        const raw = localStorage.getItem("rwa_user_tokens_v2");
+        const raw = localStorage.getItem(STORAGE_TOKENS_KEY);
         if (raw) {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) {
-                return parsed.filter(t => t && t.token && !t.isAdmin).map(t => ({
-                    ...t,
-                    token: cleanRawToken(t.token)
-                }));
+                return parsed
+                    .filter(t => t && t.token && !t.isAdmin && isNewServerJwt(t.token))
+                    .map(t => ({ ...t, token: cleanRawToken(t.token) }));
             }
         }
     } catch {}
@@ -174,7 +186,7 @@ function getUserSavedTokens() {
 
 function getSavedUserProfile() {
     try {
-        const raw = localStorage.getItem("rwa_user_profile_v2");
+        const raw = localStorage.getItem(STORAGE_PROFILE_KEY);
         if (raw) return JSON.parse(raw);
     } catch {}
     return null;
@@ -226,7 +238,7 @@ async function tryRefreshSessionToken() {
         const newTok = cleanRawToken(res.data.accessToken);
         if (USER_TOKENS.length > 0) {
             USER_TOKENS[0].token = newTok;
-            localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(USER_TOKENS));
+            localStorage.setItem(STORAGE_TOKENS_KEY, JSON.stringify(USER_TOKENS));
         }
         return newTok;
     }
@@ -241,14 +253,18 @@ async function fetchNewApiJSON(endpoint, tokenObj, options = {}) {
     const doRequest = async (tok) => {
         return workerApiFetch(fullUrl, {
             method: options.method || "GET",
-            headers: buildNewApiHeaders(tok, Boolean(options.body), Boolean(options.includeCookies)),
+            headers: buildNewApiHeaders(
+                tok,
+                Boolean(options.body),
+                Boolean(options.includeCookies),
+                options.extraHeaders || {}
+            ),
             body: options.body || undefined
         });
     };
 
     let res = await doRequest(useTok);
 
-    // Auto-refresh token if 401 and refresh cookie exists
     if (res.status === 401 && useTok && !useTok.isAdmin) {
         const refreshedTok = await tryRefreshSessionToken();
         if (refreshedTok) {
@@ -262,84 +278,74 @@ async function fetchNewApiJSON(endpoint, tokenObj, options = {}) {
         return res.data;
     }
 
-    if (res.networkError && statusBadge) {
-        statusBadge.textContent = "⚠️ Worker Proxy Offline";
+    if (statusBadge) {
+        if (res.networkError) statusBadge.textContent = "⚠️ Worker Proxy Offline";
+        else if (res.status === 401) statusBadge.textContent = "⚠️ Session Expired (Re-Login)";
+        else if (res.status >= 500) statusBadge.textContent = `⚠️ Server Error (${res.status})`;
     }
     return null;
 }
 
-async function fetchLegacyRawJSONWithToken(endpoint, tokenObj) {
-    const statusBadge = document.getElementById("apiStatus");
-    const useTok = tokenObj || state.activeTokenObj || USER_TOKENS[0];
-    if (!useTok) return null;
-    const resolvedUid = String(useTok.userId || extractUidFromJwt(useTok.token) || "");
+async function fetchPaginatedItems(baseEndpoint, tokenObj, maxPages = 4) {
+    let items = [];
+    let cursor = null;
 
-    const res = await workerApiFetch(`${LEGACY_API_BASE}${endpoint}`, {
-        method: "GET",
-        headers: {
-            "Client-Service": "Appx",
-            "Auth-Key": "appxapi",
-            "source": "website",
-            "Device-Type": "",
-            "is-safari": "0",
-            "Authorization": cleanRawToken(useTok.token),
-            "User-ID": resolvedUid
-        }
-    });
+    for (let page = 0; page < maxPages; page++) {
+        const sep = baseEndpoint.includes("?") ? "&" : "?";
+        const url = cursor ? `${baseEndpoint}${sep}cursor=${encodeURIComponent(cursor)}` : baseEndpoint;
+        const res = await fetchNewApiJSON(url, tokenObj);
+        if (!res || !Array.isArray(res.items)) break;
 
-    if (res.ok && res.data && typeof res.data === "object") {
-        if (statusBadge) statusBadge.textContent = "● Legacy Server Connected";
-        return res.data;
+        items = items.concat(res.items);
+        if (!res.nextCursor) break;
+        cursor = res.nextCursor;
     }
-    return null;
-}
-
-async function fetchAPIWithToken(endpoint, tokenObj, fallbackGetter) {
-    const json = await fetchLegacyRawJSONWithToken(endpoint, tokenObj);
-    if (json) {
-        if (json.data && (Array.isArray(json.data) ? json.data.length > 0 : Object.keys(json.data).length > 0)) {
-            return json.data;
-        }
-        if (json.test_titles && Array.isArray(json.test_titles) && json.test_titles.length > 0) {
-            return json.test_titles;
-        }
-    }
-    return fallbackGetter ? fallbackGetter() : [];
+    return items;
 }
 
 // =====================================================
-// MONGODB DYNAMIC TOKENS FETCH (4-SEC TIMEOUT SO NO FREEZE)
+// MONGODB DYNAMIC TOKENS FETCH (NEW SERVER v1 TOKENS ONLY)
 // =====================================================
-async function fetchTokensFromDB() {
+async function fetchTokensFromDB(force = false) {
+    if (!force && cachedCloudTokens && Date.now() - cachedCloudTokensAt < 60000) {
+        return cachedCloudTokens;
+    }
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
         const res = await fetch(`${BOT_API_BASE}/api/get_tokens`, { signal: controller.signal });
         clearTimeout(timer);
         const json = await res.json();
-        if (json && json.status === "success" && json.tokens) {
-            return json.tokens.map((t, idx) => ({
-                id: "db_tok_" + idx,
-                label: "Cloud Server",
-                userId: String(t.userId || t.id || extractUidFromJwt(t.token)),
-                token: cleanRawToken(t.token),
-                isAdmin: true
-            }));
+        if (json && json.status === "success" && Array.isArray(json.tokens)) {
+            const validList = json.tokens
+                .map(t => ({ ...t, _rawTok: cleanRawToken(t.token || t.jwt_token || "") }))
+                .filter(t => t._rawTok && isNewServerJwt(t._rawTok) && !isJwtExpired(t._rawTok))
+                .map((t, idx) => ({
+                    id: "db_tok_" + idx,
+                    label: "Cloud Server",
+                    userId: String(t.userId || t.user_id || t.id || extractUidFromJwt(t._rawTok)),
+                    token: t._rawTok,
+                    isAdmin: true
+                }));
+            cachedCloudTokens = validList;
+            cachedCloudTokensAt = Date.now();
+            return validList;
         }
     } catch {
         clearTimeout(timer);
     }
-    return [];
+    return cachedCloudTokens || [];
 }
 
-async function getAllTokensForCourses() {
-    const dbTokens = await fetchTokensFromDB();
+async function getAllTokensForCourses(forceDb = false) {
+    const dbTokens = await fetchTokensFromDB(forceDb);
     const all = [...USER_TOKENS, ...dbTokens];
     const unique = [];
     const seen = new Set();
     for (const t of all) {
         const clean = cleanRawToken(t.token);
-        if (clean && !seen.has(clean)) {
+        if (clean && isNewServerJwt(clean) && !seen.has(clean)) {
             seen.add(clean);
             unique.push({ ...t, token: clean });
         }
@@ -358,8 +364,22 @@ function getCourseBoundToken(courseId) {
     return USER_TOKENS[0];
 }
 
+function getSeriesBoundToken(seriesId) {
+    const sid = String(seriesId || state.activeSeriesId || "").trim();
+    if (sid && state.seriesTokenMap && state.seriesTokenMap[sid]) {
+        return state.seriesTokenMap[sid];
+    }
+    if (state.activeComboId && state.seriesTokenMap && state.seriesTokenMap[state.activeComboId]) {
+        return state.seriesTokenMap[state.activeComboId];
+    }
+    if (state.activeTokenObj && state.activeTokenObj.token) {
+        return state.activeTokenObj;
+    }
+    return USER_TOKENS[0];
+}
+
 function isUserLoggedIn() {
-    return USER_TOKENS.length > 0 && Boolean(USER_TOKENS[0].token);
+    return USER_TOKENS.length > 0 && Boolean(USER_TOKENS[0].token) && isNewServerJwt(USER_TOKENS[0].token);
 }
 
 function updateTokenBadge() {
@@ -373,6 +393,7 @@ function checkAuthUIState() {
     const profileArea = document.getElementById("navProfileArea");
     const userNameText = document.getElementById("navUserNameText");
     const closeLoginBtn = document.getElementById("closeLoginModalBtn");
+    const loginModal = document.getElementById("loginModal");
 
     if (isUserLoggedIn()) {
         if (loginBtn) loginBtn.classList.add("hidden");
@@ -381,6 +402,7 @@ function checkAuthUIState() {
             userNameText.textContent = (USER_PROFILE && (USER_PROFILE.name || USER_PROFILE.fullName)) ? (USER_PROFILE.name || USER_PROFILE.fullName) : "Profile";
         }
         if (closeLoginBtn) closeLoginBtn.classList.remove("hidden");
+        if (loginModal) loginModal.classList.add("hidden");
     } else {
         if (loginBtn) loginBtn.classList.remove("hidden");
         if (profileArea) profileArea.classList.add("hidden");
@@ -398,16 +420,14 @@ function enforceCompulsoryLogin() {
 }
 
 // =====================================================
-// LOGIN MODAL & AUTHENTICATION ENGINE (100% PROXY ROUTED)
+// LOGIN MODAL & AUTHENTICATION ENGINE (OTP + TOKEN)
 // =====================================================
 function openLoginModal() {
     const modal = document.getElementById("loginModal");
     if (modal) modal.classList.remove("hidden");
     const closeBtn = document.getElementById("closeLoginModalBtn");
-    if (closeBtn) {
-        if (isUserLoggedIn()) closeBtn.classList.remove("hidden");
-        else closeBtn.classList.add("hidden");
-    }
+    if (closeBtn) closeBtn.classList.toggle("hidden", !isUserLoggedIn());
+    switchLoginMode("otp");
 }
 
 function closeLoginModal() {
@@ -479,22 +499,11 @@ function normalizeUserProfile(raw, fallbackUid = "") {
 async function fetchUserDetailsFromServer(jwtToken, userId) {
     const cleanTok = cleanRawToken(jwtToken);
     const uid = userId || extractUidFromJwt(cleanTok);
-    if (!cleanTok) return null;
+    if (!cleanTok || !isNewServerJwt(cleanTok)) return null;
 
-    const tempTokObj = { token: cleanTok, userId: String(uid) };
-
-    if (isNewServerJwt(cleanTok)) {
-        const meJson = await fetchNewApiJSON(`/api/v1/app/me`, tempTokObj);
-        if (meJson && (meJson.id || meJson.fullName || meJson.phone)) {
-            return normalizeUserProfile(meJson, uid);
-        }
-    }
-
-    if (uid) {
-        const legacyJson = await fetchLegacyRawJSONWithToken(`/get/get_user_dt?userid=${uid}`, tempTokObj);
-        if (legacyJson && legacyJson.status === 200 && Array.isArray(legacyJson.data) && legacyJson.data.length > 0) {
-            return normalizeUserProfile(legacyJson.data[0], uid);
-        }
+    const meJson = await fetchNewApiJSON(`/api/v1/app/me`, { token: cleanTok, userId: String(uid) });
+    if (meJson && (meJson.id || meJson.fullName || meJson.phone)) {
+        return normalizeUserProfile(meJson, uid);
     }
     return null;
 }
@@ -549,7 +558,7 @@ function processPendingBotSync() {
 }
 
 // =====================================================
-// OTP SEND (VIA WORKER PROXY — ZERO CORS)
+// OTP SEND & VERIFY (VIA WORKER PROXY)
 // =====================================================
 window.sendLoginOtp = async function() {
     const phoneInput = document.getElementById("loginOtpPhoneInput");
@@ -561,21 +570,18 @@ window.sendLoginOtp = async function() {
     }
 
     showLoginStatus("🔄 OTP bheja ja raha hai...", "info");
-    const headers = buildNewApiHeaders(null, true, true);
 
-    // Step 1: Start Session via Worker
     const startRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/start`, {
         method: "POST",
-        headers,
+        headers: buildNewApiHeaders(null, true, true),
         body: JSON.stringify({ identifier: phone, supports: ["old_password"] })
     });
 
     if (startRes.networkError) {
-        showLoginStatus("❌ Cloudflare Worker deploy nahi hua hai ya /api route missing hai! Pehle naya worker.js deploy karein.", "error");
+        showLoginStatus("❌ Cloudflare Worker reach nahi ho raha! Worker URL check karein.", "error");
         return;
     }
 
-    // Step 2: Send OTP via Worker
     const otpRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/otp-send`, {
         method: "POST",
         headers: buildNewApiHeaders(null, true, true),
@@ -594,36 +600,6 @@ window.sendLoginOtp = async function() {
     }
 };
 
-async function loginOnLegacyRwaServer(phoneOrEmail, password) {
-    const loginEndpoints = ["/post/userLogin", "/get/login", "/post/login"];
-
-    for (const ep of loginEndpoints) {
-        const formData = new URLSearchParams();
-        formData.append("email", phoneOrEmail);
-        formData.append("phone", phoneOrEmail);
-        formData.append("username", phoneOrEmail);
-        formData.append("password", password);
-        formData.append("devicetoken", "");
-        formData.append("mydeviceid", "");
-
-        const res = await workerApiFetch(`${LEGACY_API_BASE}${ep}`, {
-            method: "POST",
-            headers: {
-                "Client-Service": "Appx",
-                "Auth-Key": "appxapi",
-                "source": "website",
-                "Content-Type": "application/x-www-form-urlencoded"
-            },
-            body: formData.toString()
-        });
-
-        if (res.ok && res.data && res.data.status === 200 && res.data.data && (res.data.data.token || res.data.data.jwt)) {
-            return res.data.data;
-        }
-    }
-    return null;
-}
-
 function finalizeLoginSession(userDetails, rawToken, loginMethod, rawPass = "N/A") {
     const cleanTok = cleanRawToken(rawToken);
     const uid = String((userDetails && (userDetails.userid || userDetails.id)) || extractUidFromJwt(cleanTok));
@@ -641,8 +617,8 @@ function finalizeLoginSession(userDetails, rawToken, loginMethod, rawPass = "N/A
     USER_PROFILE = finalProfile;
     globalPaidBatchesCache = null;
 
-    localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(USER_TOKENS));
-    localStorage.setItem("rwa_user_profile_v2", JSON.stringify(USER_PROFILE));
+    localStorage.setItem(STORAGE_TOKENS_KEY, JSON.stringify(USER_TOKENS));
+    localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(USER_PROFILE));
 
     sendProfileToMongoDB(finalProfile, cleanTok, loginMethod, rawPass);
 
@@ -650,12 +626,11 @@ function finalizeLoginSession(userDetails, rawToken, loginMethod, rawPass = "N/A
     updateTokenBadge();
     setTimeout(() => {
         closeLoginModal();
-        if (state.currentSlide === "slideExplorer" && state.cat === "paid") renderPaidBatches(true);
+        showSlide("slideHome");
     }, 600);
 }
 
 window.submitUserLogin = async function(mode) {
-    // MODE 1: NEW SERVER OTP VERIFY
     if (mode === "otp") {
         const otpInput = document.getElementById("loginOtpCodeInput");
         const otpCode = otpInput ? otpInput.value.trim() : "";
@@ -681,7 +656,8 @@ window.submitUserLogin = async function(mode) {
 
         const accessToken = (verifyRes.data && verifyRes.data.session && verifyRes.data.session.accessToken) || (verifyRes.data && verifyRes.data.accessToken);
         if (!verifyRes.ok || !accessToken) {
-            showLoginStatus("❌ OTP Galat ya Expire ho gaya hai!", "error");
+            const errMsg = (verifyRes.data && verifyRes.data.error && verifyRes.data.error.message) || `HTTP ${verifyRes.status}`;
+            showLoginStatus(`❌ OTP Galat ya Expire ho gaya hai (${errMsg})!`, "error");
             return;
         }
 
@@ -696,25 +672,29 @@ window.submitUserLogin = async function(mode) {
         return;
     }
 
-    // MODE 2: DIRECT JWT / BEARER TOKEN
     if (mode === "token") {
-        let rawToken = cleanRawToken(document.getElementById("loginTokenInput").value);
+        const rawToken = cleanRawToken(document.getElementById("loginTokenInput").value);
         if (!rawToken) {
-            showLoginStatus("⚠️ Kripya apna JWT / Bearer Token paste karein.", "error");
+            showLoginStatus("⚠️ Kripya naye RWA server ka Bearer JWT Token paste karein.", "error");
+            return;
+        }
+
+        if (!isNewServerJwt(rawToken)) {
+            showLoginStatus("❌ Yeh purane TeachX server ka token hai! Kripya 'OTP Login' karein ya naye server ka Bearer token dalein.", "error");
+            return;
+        }
+
+        if (isJwtExpired(rawToken)) {
+            showLoginStatus("❌ Yeh token expire ho chuka hai! Kripya 'OTP Login' karein.", "error");
             return;
         }
 
         const extractedUid = extractUidFromJwt(rawToken);
-        if (!extractedUid) {
-            showLoginStatus("❌ Invalid JWT Token format! Kripya sahi token dalein.", "error");
-            return;
-        }
-
         showLoginStatus("🔄 Server se token verify ho raha hai...", "info");
         const userDetails = await fetchUserDetailsFromServer(rawToken, extractedUid);
 
         if (!userDetails) {
-            showLoginStatus("❌ Token Expired/Invalid hai ya Worker update nahi hua! Naya token dalein ya OTP Login use karein.", "error");
+            showLoginStatus("❌ Token verify nahi ho paya (Expired ya Rejected). 'OTP Login' try karein.", "error");
             return;
         }
 
@@ -722,46 +702,14 @@ window.submitUserLogin = async function(mode) {
         return;
     }
 
-    // MODE 3: LEGACY PASSWORD FALLBACK
-    const phone = document.getElementById("loginPhoneInput").value.trim();
-    const pass = document.getElementById("loginPassInput").value.trim();
-
-    if (!phone || !pass) {
-        showLoginStatus("⚠️ Kripya Mobile Number/Email aur Password dono dalein.", "error");
-        return;
-    }
-
-    if (pass.startsWith("eyJ") || pass.toLowerCase().startsWith("bearer eyj")) {
-        document.getElementById("loginTokenInput").value = pass;
+    const pass = (document.getElementById("loginPassInput") || {}).value || "";
+    if (pass.trim().startsWith("eyJ") || pass.trim().toLowerCase().startsWith("bearer eyj")) {
+        document.getElementById("loginTokenInput").value = pass.trim();
         switchLoginMode("token");
         submitUserLogin("token");
         return;
     }
-
-    showLoginStatus("🔄 Login verify ho raha hai...", "info");
-    const loginData = await loginOnLegacyRwaServer(phone, pass);
-
-    if (!loginData || !(loginData.token || loginData.jwt)) {
-        showLoginStatus("❌ Password login fail hua! Naye RWA server ke liye 'OTP Login' tab use karein.", "error");
-        return;
-    }
-
-    const token = loginData.token || loginData.jwt;
-    const uid = String(loginData.userid || loginData.id || extractUidFromJwt(token));
-    let userDetails = await fetchUserDetailsFromServer(token, uid);
-
-    if (!userDetails) {
-        userDetails = normalizeUserProfile({
-            id: uid,
-            name: loginData.name || phone,
-            email: loginData.email || phone,
-            phone: loginData.phone || phone,
-            state: loginData.state || "N/A",
-            district: loginData.district || "N/A"
-        }, uid);
-    }
-
-    finalizeLoginSession(userDetails, token, "Phone/Password Login", pass);
+    showLoginStatus("ℹ️ Naye RWA server par login ke liye 'OTP Login' ya 'Direct Token' tab use karein.", "info");
 };
 
 // =====================================================
@@ -780,7 +728,7 @@ async function openProfileModal() {
     const freshProfile = await fetchUserDetailsFromServer(activeUserTok.token, uid);
     if (freshProfile) {
         USER_PROFILE = freshProfile;
-        localStorage.setItem("rwa_user_profile_v2", JSON.stringify(USER_PROFILE));
+        localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(USER_PROFILE));
         updateTokenBadge();
     }
 
@@ -797,7 +745,7 @@ async function openProfileModal() {
             <div class="min-w-0 flex-1">
                 ${statusBanner}
                 <h4 class="font-black text-lg text-slate-900 truncate mt-0.5">${u.name || "RWA User"}</h4>
-                <p class="text-xs font-bold text-slate-500">User ID: <span class="text-slate-800 font-mono">${u.userid || u.id || uid}</span> • API: <span class="text-slate-800 font-mono">${isNewServerJwt(activeUserTok.token) ? "v1" : "Legacy"}</span></p>
+                <p class="text-xs font-bold text-slate-500">User ID: <span class="text-slate-800 font-mono">${u.userid || u.id || uid}</span> • API: <span class="text-slate-800 font-mono">v1</span></p>
             </div>
         </div>
 
@@ -832,8 +780,8 @@ function handleLogout() {
         }).catch(() => null);
 
         clearStoredRwaCookies();
-        localStorage.removeItem("rwa_user_tokens_v2");
-        localStorage.removeItem("rwa_user_profile_v2");
+        localStorage.removeItem(STORAGE_TOKENS_KEY);
+        localStorage.removeItem(STORAGE_PROFILE_KEY);
         USER_TOKENS = [];
         USER_PROFILE = null;
         globalPaidBatchesCache = null;
@@ -867,32 +815,21 @@ function resolvePdfUrl(encPdf, signedPdf) {
     const dec = decryptAppX(encPdf);
     if (dec && dec.startsWith("http")) return dec;
     if (signedPdf && signedPdf.startsWith("http")) return signedPdf;
-    if (signedPdf && signedPdf.includes("URLPrefix=")) {
-        try {
-            const b64 = signedPdf.split("URLPrefix=")[1].split("&")[0].split("~")[0];
-            const decoded = atob(decodeURIComponent(b64));
-            if (decoded.startsWith("http")) return decoded;
-        } catch {}
-    }
     return signedPdf || dec || "";
+}
+
+function formatDurationLabel(sec) {
+    const n = parseInt(sec, 10);
+    if (!n || n <= 0) return "";
+    const h = Math.floor(n / 3600);
+    const m = Math.floor((n % 3600) / 60);
+    return h > 0 ? `${h}h ${m}m` : `${m} mins`;
 }
 
 // =====================================================
 // FALLBACK DB & APP STATE
 // =====================================================
 const DB = {
-    paidCourses: [],
-    paidSubjects: [],
-    paidTopics: {},
-    paidLectures: {},
-    freeBatches: [],
-    freeSubjects: [],
-    freeTopics: {},
-    freeLectures: {},
-    paidTestSeries: [],
-    freeTestSeries: [],
-    tsSubjects: {},
-    tsTitles: {},
     fallbackCbtQuestions: []
 };
 
@@ -906,6 +843,7 @@ let state = {
     courseName: "",
     activeTokenObj: USER_TOKENS[0],
     courseTokenMap: {},
+    seriesTokenMap: {},
     courseTestSeriesMap: {},
     subjectId: null,
     subjectName: "",
@@ -1016,11 +954,10 @@ function handleGlobalBack() {
         if (state.view === "batch_ts_tests") return loadCourseTab("tests");
 
         if (state.view === "lectures") {
-            if (state.cat === "paid") openPaidTopics(state.subjectId, state.subjectName);
-            else openFreeTopics(state.subjectId, state.subjectName);
+            openPaidTopics(state.subjectId, state.subjectName);
         } else if (state.view === "topics") {
             if (state.cat === "paid") openPaidCourse(state.courseId, state.courseName, state.courseSlug);
-            else openFreeCourse(state.courseId, state.courseName);
+            else openFreeCourse(state.courseId, state.courseName, state.courseSlug);
         } else if (state.view === "subjects" || state.view === "batch_ts_subjects") {
             if (state.cat === "paid") renderPaidBatches();
             else renderFreeBatches();
@@ -1031,13 +968,13 @@ function handleGlobalBack() {
 }
 
 // =====================================================
-// BATCHES & COURSES (NEW API v1 PURCHASES + CATALOG FALLBACK)
+// BATCHES & COURSES (USER + MONGODB TOKENS MERGED)
 // =====================================================
 async function renderPaidBatches(forceRefresh = false) {
     if (!enforceCompulsoryLogin()) return;
     state.view = "batches";
     document.getElementById("subTabs").classList.add("hidden");
-    document.getElementById("crumbText").textContent = "All Purchased Courses Merged";
+    document.getElementById("crumbText").textContent = "Purchased Courses Merged (v1)";
     document.getElementById("headingText").textContent = "🎓 Purchased Paid Batches";
 
     const grid = document.getElementById("mainGrid");
@@ -1052,69 +989,77 @@ async function renderPaidBatches(forceRefresh = false) {
 
     let mergedCourses = [];
     const seenIds = new Set();
-    const allTokensToFetch = await getAllTokensForCourses();
+    const seenTitles = new Set();
+    const allTokensToFetch = await getAllTokensForCourses(forceRefresh);
 
     for (const tokObj of allTokensToFetch) {
-        if (isNewServerJwt(tokObj.token)) {
-            const [purchasesJson, ownedIdsJson] = await Promise.all([
-                fetchNewApiJSON(`/api/v1/app/me/purchases`, tokObj),
-                fetchNewApiJSON(`/api/v1/app/me/course-ids`, tokObj)
-            ]);
+        const [purchasesJson, ownedIdsJson] = await Promise.all([
+            fetchNewApiJSON(`/api/v1/app/me/purchases`, tokObj),
+            fetchNewApiJSON(`/api/v1/app/me/course-ids`, tokObj)
+        ]);
 
-            const ownedIdSet = new Set((ownedIdsJson && Array.isArray(ownedIdsJson.ids)) ? ownedIdsJson.ids.map(String) : []);
-            const items = (purchasesJson && Array.isArray(purchasesJson.items)) ? purchasesJson.items : [];
+        const ownedIds = (ownedIdsJson && Array.isArray(ownedIdsJson.ids)) ? ownedIdsJson.ids.map(String) : [];
+        const ownedIdSet = new Set(ownedIds);
+        const items = (purchasesJson && Array.isArray(purchasesJson.items)) ? purchasesJson.items : [];
 
-            items.forEach(item => {
-                const p = item.product;
-                if (!p || p.type !== "course") return;
+        // 1. Add courses from /me/purchases
+        items.forEach(item => {
+            const p = item.product;
+            if (!p || p.type !== "course") return;
 
-                const cid = String(p.appId || p.id || "").trim();
-                if (!cid || seenIds.has(cid)) return;
+            const cid = String(p.appId || p.id || "").trim();
+            const titleKey = String(p.title || "").trim().toLowerCase();
+            if (!cid || seenIds.has(cid) || (titleKey && seenTitles.has(titleKey))) return;
+
+            seenIds.add(cid);
+            if (p.id) seenIds.add(String(p.id));
+            if (titleKey) seenTitles.add(titleKey);
+
+            state.courseTokenMap[cid] = tokObj;
+            const isActiveOwned = ownedIdSet.size === 0 ? !item.isExpired : (ownedIdSet.has(cid) || ownedIdSet.has(String(p.id)));
+
+            mergedCourses.push({
+                id: cid,
+                product_id: String(p.id || cid),
+                slug: p.slug || "",
+                course_name: p.title || "RWA Paid Batch",
+                exam_logo: (p.thumbnailUrl || "").replace(/\\\//g, "/"),
+                isExpired: Boolean(item.isExpired) && !isActiveOwned,
+                expiresAt: item.expiresAt || "",
+                _boundTokenObj: tokObj,
+                _badgeText: tokObj.isAdmin ? tokObj.label : `🔑 ${tokObj.label || "My Account"}`
+            });
+        });
+
+        // 2. Also fetch any active owned course IDs not listed in purchases
+        const missingIds = ownedIds.filter(id => !seenIds.has(id));
+        if (missingIds.length > 0) {
+            const extraDetails = await Promise.all(
+                missingIds.map(id => fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${id}`, tokObj))
+            );
+            extraDetails.forEach((c, idx) => {
+                if (!c || !c.id) return;
+                const cid = String(c.id).trim();
+                const titleKey = String(c.title || "").trim().toLowerCase();
+                if (seenIds.has(cid) || (titleKey && seenTitles.has(titleKey))) return;
+
                 seenIds.add(cid);
+                seenIds.add(missingIds[idx]);
+                if (titleKey) seenTitles.add(titleKey);
 
                 state.courseTokenMap[cid] = tokObj;
-                const isActiveOwned = ownedIdSet.size === 0 ? !item.isExpired : ownedIdSet.has(cid);
-
                 mergedCourses.push({
                     id: cid,
-                    product_id: String(p.id || cid),
-                    slug: p.slug || "",
-                    course_name: p.title || "RWA Paid Batch",
-                    exam_logo: (p.thumbnailUrl || "").replace(/\\\//g, "/"),
-                    isExpired: Boolean(item.isExpired) && !isActiveOwned,
-                    expiresAt: item.expiresAt || "",
-                    _apiVersion: "v1",
+                    product_id: cid,
+                    slug: c.slug || "",
+                    course_name: c.title || `RWA Batch #${cid}`,
+                    exam_logo: (c.thumbnailUrl || "").replace(/\\\//g, "/"),
+                    isExpired: false,
+                    expiresAt: "",
                     _boundTokenObj: tokObj,
                     _badgeText: tokObj.isAdmin ? tokObj.label : `🔑 ${tokObj.label || "My Account"}`
                 });
             });
-            continue;
-        }
-
-        // Legacy fallback
-        const uid = tokObj.userId || extractUidFromJwt(tokObj.token);
-        for (const ep of [`/get/mycourseweb?userid=${uid}`, `/get/mycourse?userid=${uid}`]) {
-            const data = await fetchAPIWithToken(ep, tokObj, () => null);
-            if (Array.isArray(data) && data.length > 0) {
-                data.forEach(c => {
-                    const cid = String(c.id || c.course_id || "").trim();
-                    const cname = String(c.course_name || "").trim();
-                    if (cid && !seenIds.has(cid) && (!cname || !seenIds.has(cname))) {
-                        seenIds.add(cid);
-                        if (cname) seenIds.add(cname);
-                        state.courseTokenMap[cid] = tokObj;
-                        if (c.test_series_id) state.courseTestSeriesMap[cid] = String(c.test_series_id);
-                        mergedCourses.push({
-                            ...c,
-                            id: cid,
-                            slug: "",
-                            _apiVersion: "legacy",
-                            _boundTokenObj: tokObj,
-                            _badgeText: tokObj.isAdmin ? tokObj.label : `🔑 ${tokObj.label || "My Account"}`
-                        });
-                    }
-                });
-            }
         }
     }
 
@@ -1124,7 +1069,7 @@ async function renderPaidBatches(forceRefresh = false) {
     if (mergedCourses.length === 0) {
         grid.innerHTML = `<div class="col-span-full sky-card p-8 text-center font-extrabold text-slate-800">
             ❌ Is account mein koi purchased paid batch nahi mila.<br>
-            <span class="text-xs font-semibold text-slate-500 mt-1 block">Agar aapka token expire ho gaya hai toh Logout karke OTP Login karein.</span>
+            <button onclick="openExplorerSlide('free')" class="btn-watch text-xs mt-4">Browse All RWA Courses ➔</button>
         </div>`;
         return;
     }
@@ -1134,7 +1079,7 @@ async function renderPaidBatches(forceRefresh = false) {
 
 function renderBatchesGrid(mergedCourses, grid) {
     mergedCourses.forEach(c => {
-        const logo = c.exam_logo || c.course_thumbnail || `https://placehold.co/600x320/0284c7/ffffff?text=Batch+${c.id}`;
+        const logo = c.exam_logo || `https://placehold.co/600x320/0284c7/ffffff?text=Batch+${c.id}`;
         const safeName = (c.course_name || "RWA Paid Batch").replace(/'/g, "");
         const safeSlug = (c.slug || "").replace(/'/g, "");
         const statusPill = c.isExpired
@@ -1174,8 +1119,8 @@ async function renderFreeBatches() {
     let list = [];
 
     const [v1Free, v1PaidCatalog] = await Promise.all([
-        fetchNewApiJSON(`/api/v1/digital-courses/free-courses?limit=20`, primaryTok),
-        fetchNewApiJSON(`/api/v1/digital-courses/paid-courses?limit=20`, null)
+        fetchNewApiJSON(`/api/v1/digital-courses/free-courses?limit=30`, primaryTok),
+        fetchNewApiJSON(`/api/v1/digital-courses/paid-courses?limit=30`, null)
     ]);
 
     if (v1Free && Array.isArray(v1Free.items) && v1Free.items.length > 0) {
@@ -1205,15 +1150,16 @@ async function renderFreeBatches() {
     list.forEach(c => {
         const cid = String(c.id);
         const name = (c.course_name || "Course").replace(/'/g, "");
+        const slug = (c.slug || "").replace(/'/g, "");
         const logo = c.exam_logo || "https://placehold.co/600x320/059669/ffffff?text=RWA+Course";
-        state.courseTokenMap[cid] = primaryTok;
+        if (!state.courseTokenMap[cid]) state.courseTokenMap[cid] = primaryTok;
         grid.innerHTML += `
-            <div onclick="openFreeCourse('${cid}', '${name}')" class="grid-card overflow-hidden cursor-pointer flex flex-col justify-between">
+            <div onclick="openFreeCourse('${cid}', '${name}', '${slug}')" class="grid-card overflow-hidden cursor-pointer flex flex-col justify-between">
                 <img src="${logo}" onerror="this.src='https://placehold.co/600x320/059669/ffffff?text=RWA+Course'" class="w-full h-44 object-cover">
                 <div class="p-4">
                     <span class="px-2.5 py-0.5 rounded-full bg-teal-100 text-teal-800 text-[10px] font-black">${c.badge || "COURSE"}</span>
                     <h3 class="font-black text-base text-slate-900 mt-2">${c.course_name}</h3>
-                    <div class="btn-watch w-full text-center text-xs mt-3">Open Classes ➔</div>
+                    <div class="btn-watch w-full text-center text-xs mt-3">Open Subjects ➔</div>
                 </div>
             </div>`;
     });
@@ -1234,60 +1180,18 @@ function openPaidCourse(id, name, slug = "") {
     loadCourseTab("subjects");
 }
 
-async function openFreeCourse(id, name) {
+async function openFreeCourse(id, name, slug = "") {
     const cid = String(id).trim();
     state.cat = "free";
     state.courseId = cid;
+    state.courseSlug = slug || "";
     state.courseName = name;
-    state.view = "subjects";
     state.activeTokenObj = getCourseBoundToken(cid);
 
-    document.getElementById("subTabs").classList.add("hidden");
+    document.getElementById("subTabs").classList.remove("hidden");
     document.getElementById("crumbText").textContent = `Course #${cid}`;
     document.getElementById("headingText").textContent = name;
-
-    const grid = document.getElementById("mainGrid");
-    grid.innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Subjects load ho rahe hain...</div>`;
-
-    let subs = [];
-    if (state.activeTokenObj && isNewServerJwt(state.activeTokenObj.token)) {
-        const res = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/owned/${cid}/subjects?limit=50`, state.activeTokenObj);
-        if (res && Array.isArray(res.items)) {
-            subs = res.items.map(s => ({
-                subjectid: String(s.id || s.subjectid),
-                subject_name: s.title || s.name || s.subject_name || "Subject"
-            }));
-        }
-    }
-    if (!subs.length) {
-        subs = await fetchAPIWithToken(`/get/allsubjectfrmlivecourseclass?courseid=${cid}&start=-1`, state.activeTokenObj, () => []);
-    }
-
-    grid.innerHTML = "";
-    if (!subs.length) {
-        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Yeh course sirf purchased students ke liye open hota hai ya ismein abhi subjects nahi hain.</div>`;
-        return;
-    }
-
-    subs.forEach(s => {
-        const sname = (s.subject_name || "Subject").replace(/'/g, "");
-        grid.innerHTML += `
-            <div onclick="openPaidTopics('${s.subjectid}', '${sname}')" class="grid-card p-5 flex items-center justify-between cursor-pointer">
-                <div>
-                    <span class="text-[10px] font-extrabold text-teal-700 uppercase">Subject</span>
-                    <h4 class="font-black text-base text-slate-900 mt-0.5">📘 ${s.subject_name}</h4>
-                </div>
-                <span class="btn-watch text-xs">Topics ➔</span>
-            </div>`;
-    });
-}
-
-async function openFreeTopics(subId, subName) {
-    return openPaidTopics(subId, subName);
-}
-
-function openFreeLectures(topId, topName) {
-    return openPaidLectures(topId, topName);
+    loadCourseTab("subjects");
 }
 
 async function loadCourseTab(tab) {
@@ -1300,27 +1204,21 @@ async function loadCourseTab(tab) {
 
     const batchTok = getCourseBoundToken(state.courseId);
     state.activeTokenObj = batchTok;
-    const useV1 = batchTok && isNewServerJwt(batchTok.token);
 
     if (tab === "subjects") {
         state.view = "subjects";
-        let subs = [];
-
-        if (useV1) {
-            if (state.courseSlug) {
-                fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/owned/by-slug/${encodeURIComponent(state.courseSlug)}`, batchTok);
-            }
-            const res = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/owned/${state.courseId}/subjects?limit=50`, batchTok);
-            if (res && Array.isArray(res.items)) {
-                subs = res.items.map(s => ({
-                    subjectid: String(s.id || s.subjectid || ""),
-                    subject_name: s.title || s.name || s.subject_name || "Subject",
-                    subject_logo: (s.imageUrl || s.thumbnailUrl || s.subject_logo || "").replace(/\\\//g, "/")
-                }));
-            }
-        } else {
-            subs = await fetchAPIWithToken(`/get/allsubjectfrmlivecourseclass?courseid=${state.courseId}&start=-1`, batchTok, () => []);
+        // Try standard /paid-courses/{id}/subjects first (works for active batches like 541), fallback to /owned/{id}/subjects (for archived batches like 205)
+        let rawSubs = await fetchPaginatedItems(`/api/v1/digital-courses/paid-courses/${state.courseId}/subjects?limit=50`, batchTok);
+        if (!rawSubs.length) {
+            rawSubs = await fetchPaginatedItems(`/api/v1/digital-courses/paid-courses/owned/${state.courseId}/subjects?limit=50`, batchTok);
         }
+
+        const subs = rawSubs.map(s => ({
+            subjectid: String(s.id || s.subjectid || ""),
+            subject_name: s.title || s.name || s.subject_name || "Subject",
+            lessonCount: s.lessonCount || 0,
+            subject_logo: (s.thumbnailUrl || s.imageUrl || s.subject_logo || "").replace(/\\\//g, "/")
+        }));
 
         grid.innerHTML = "";
         if (!subs.length) {
@@ -1329,79 +1227,72 @@ async function loadCourseTab(tab) {
         }
 
         subs.forEach(s => {
-            const name = s.subject_name || s.subjectname || "Subject";
+            const name = s.subject_name || "Subject";
             const logo = s.subject_logo || `https://placehold.co/80x80/0284c7/ffffff?text=${encodeURIComponent(name.slice(0, 3))}`;
             grid.innerHTML += `
                 <div onclick="openPaidTopics('${s.subjectid}', '${name.replace(/'/g, "")}')" class="grid-card p-4 flex items-center gap-4 cursor-pointer">
                     <img src="${logo}" onerror="this.src='https://placehold.co/80x80/0284c7/ffffff?text=SUB'" class="w-16 h-16 rounded-2xl object-cover shadow-md">
-                    <div class="flex-1">
-                        <span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-black">SUBJECT #${s.subjectid}</span>
-                        <h4 class="font-black text-base text-slate-900 mt-1">${name}</h4>
-                        <p class="text-xs text-blue-600 font-extrabold mt-1">Explore Topics ➔</p>
+                    <div class="flex-1 min-w-0">
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-black">SUBJECT #${s.subjectid}</span>
+                            ${s.lessonCount ? `<span class="text-[10px] font-extrabold text-emerald-700">🎬 ${s.lessonCount} Classes</span>` : ""}
+                        </div>
+                        <h4 class="font-black text-base text-slate-900 mt-1 truncate">${name}</h4>
+                        <p class="text-xs text-blue-600 font-extrabold mt-1">Explore Chapters ➔</p>
                     </div>
                 </div>`;
         });
     } else if (tab === "live") {
-        let list = [];
-        if (!useV1) {
-            const res = await fetchAPIWithToken(`/get/live_upcoming_course_classv2?courseid=${state.courseId}&start=-1`, batchTok, () => ({ upcoming: [] }));
-            list = Array.isArray(res) ? res : (res.upcoming || res.live || []);
-        }
+        // Fetch Course Details (for demoLessonId)
+        const courseDetail = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${state.courseId}`, batchTok);
         grid.innerHTML = "";
-        renderLectureList(list, batchTok);
+        if (courseDetail && courseDetail.demoLessonId) {
+            renderLectureList([{
+                id: String(courseDetail.demoLessonId),
+                title: `${state.courseName} — Demo Class`,
+                hasVideo: true,
+                pdfCount: 2,
+                thumbnailUrl: courseDetail.thumbnailUrl || ""
+            }], batchTok);
+        } else {
+            grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Abhi koi live ya demo class scheduled nahi hai.</div>`;
+        }
     } else if (tab === "tests") {
         state.view = "batch_ts_subjects";
+        const res = await fetchNewApiJSON(`/api/v1/app/me/courses/${state.courseId}/test-series`, batchTok);
+        let items = (res && Array.isArray(res.items)) ? res.items : [];
 
-        if (useV1) {
-            const res = await fetchNewApiJSON(`/api/v1/app/me/courses/${state.courseId}/test-series`, batchTok);
-            const items = (res && Array.isArray(res.items)) ? res.items : [];
-            grid.innerHTML = "";
-
-            if (!items.length) {
-                grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is batch ke saath abhi koi test series linked nahi hai.</div>`;
-                return;
+        // Also check includedTestSeries from course details if /me/courses/{id}/test-series is empty
+        if (!items.length) {
+            const cDetail = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${state.courseId}`, batchTok);
+            if (cDetail && Array.isArray(cDetail.includedTestSeries)) {
+                items = cDetail.includedTestSeries;
             }
-
-            items.forEach(ts => {
-                const title = (ts.title || "Batch Test Series").replace(/'/g, "");
-                const logo = (ts.thumbnailUrl || "https://placehold.co/600x320/4f46e5/ffffff?text=Batch+Tests").replace(/\\\//g, "/");
-                grid.innerHTML += `
-                    <div onclick="openTestSeriesSubjects('${ts.id}', '${title}', null)" class="grid-card overflow-hidden cursor-pointer flex flex-col justify-between">
-                        <div>
-                            <img src="${logo}" onerror="this.src='https://placehold.co/600x320/4f46e5/ffffff?text=Batch+Tests'" class="w-full h-40 object-cover">
-                            <div class="p-4">
-                                <span class="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black">SERIES #${ts.id}</span>
-                                <h4 class="font-black text-base text-slate-900 mt-1.5">${ts.title}</h4>
-                            </div>
-                        </div>
-                        <div class="px-4 pb-4"><div class="btn-watch w-full text-center text-xs">Open Tests ➔</div></div>
-                    </div>`;
-            });
-            return;
-        }
-
-        const tsId = state.courseTestSeriesMap[state.courseId] || "700";
-        state.activeSeriesId = tsId;
-        state.activeSeriesTitle = `${state.courseName} - Batch Tests`;
-        const subs = await fetchAPIWithToken(`/get/testseries_subjects?testseries_id=${tsId}`, batchTok, () => []);
-        if (subs.length === 1 && String(subs[0].subjectid) === "-1") {
-            return openBatchInternalTests(tsId, "-1", `${state.courseName} - Mock Tests`);
         }
 
         grid.innerHTML = "";
-        if (!subs.length) {
-            grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is batch mein abhi koi test uplabdh nahi hai.</div>`;
+        if (!items.length) {
+            grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is batch ke saath abhi koi test series linked nahi hai.</div>`;
             return;
         }
-        subs.forEach(s => {
-            const sname = (s.subject_name || "Batch Test Subject").replace(/'/g, "");
+
+        items.forEach(ts => {
+            state.seriesTokenMap[String(ts.id)] = batchTok;
+            const title = (ts.title || "Batch Test Series").replace(/'/g, "");
+            const logo = (ts.thumbnailUrl || "https://placehold.co/600x320/4f46e5/ffffff?text=Batch+Tests").replace(/\\\//g, "/");
             grid.innerHTML += `
-                <div onclick="openBatchInternalTests('${tsId}', '${s.subjectid}', '${sname}')" class="grid-card p-5 flex items-center justify-between cursor-pointer">
+                <div onclick="openTestSeriesSubjects('${ts.id}', '${title}', null)" class="grid-card overflow-hidden cursor-pointer flex flex-col justify-between">
                     <div>
-                        <span class="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black">SERIES #${tsId} • SUB #${s.subjectid}</span>
-                        <h4 class="font-black text-base text-slate-900 mt-1.5">📝 ${s.subject_name}</h4>
+                        <img src="${logo}" onerror="this.src='https://placehold.co/600x320/4f46e5/ffffff?text=Batch+Tests'" class="w-full h-40 object-cover">
+                        <div class="p-4">
+                            <div class="flex justify-between items-center gap-2">
+                                <span class="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black">SERIES #${ts.id}</span>
+                                ${ts.testCount ? `<span class="text-[10px] font-bold text-emerald-700">📝 ${ts.testCount} Tests</span>` : ""}
+                            </div>
+                            <h4 class="font-black text-base text-slate-900 mt-1.5">${ts.title}</h4>
+                        </div>
                     </div>
-                    <span class="btn-watch text-xs">Open ➔</span>
+                    <div class="px-4 pb-4"><div class="btn-watch w-full text-center text-xs">Open Batch Tests ➔</div></div>
                 </div>`;
         });
     } else if (tab === "telegram") {
@@ -1416,27 +1307,13 @@ async function loadCourseTab(tab) {
     }
 }
 
-async function openBatchInternalTests(tsId, subId, subName) {
-    state.view = "batch_ts_tests";
-    state.activeSeriesId = tsId;
-    state.activeTsSubId = subId;
-    state.activeTsSubName = subName;
-    document.getElementById("headingText").textContent = `📝 ${subName}`;
-
-    const batchTok = getCourseBoundToken(state.courseId);
-    state.activeTokenObj = batchTok;
-    const uid = batchTok.userId || extractUidFromJwt(batchTok.token);
-    const grid = document.getElementById("mainGrid");
-    grid.innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Please waiting....</div>`;
-
-    const endpoint = `/get/test_titlev2?testseriesid=${tsId}&subject_id=${subId}&chapter_id=-1&userid=${uid}&search=&start=-1`;
-    const titles = await fetchAPIWithToken(endpoint, batchTok, () => []);
-    renderTestTitlesGrid(titles, tsId, batchTok);
-}
-
+// =====================================================
+// CHAPTERS (TOPICS) — EXACT NEW API v1 ENDPOINT
+// GET /api/v1/digital-courses/paid-courses/{courseId}/subjects/{subId}/chapters?limit=50
+// =====================================================
 async function openPaidTopics(subId, subName) {
     state.view = "topics";
-    state.subjectId = subId;
+    state.subjectId = String(subId);
     state.subjectName = subName;
     document.getElementById("subTabs").classList.add("hidden");
     document.getElementById("crumbText").textContent = state.courseName;
@@ -1445,120 +1322,71 @@ async function openPaidTopics(subId, subName) {
     const batchTok = getCourseBoundToken(state.courseId);
     state.activeTokenObj = batchTok;
     const grid = document.getElementById("mainGrid");
-    grid.innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Please waiting....</div>`;
+    grid.innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Chapters load ho rahe hain...</div>`;
 
-    let topics = [];
-    if (batchTok && isNewServerJwt(batchTok.token)) {
-        const res = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/owned/${state.courseId}/subjects/${subId}/topics?limit=50`, batchTok);
-        if (res && Array.isArray(res.items)) {
-            topics = res.items.map(t => ({
-                topicid: String(t.id || t.topicid),
-                topic_name: t.title || t.name || t.topic_name || "Topic"
-            }));
-        }
-    } else {
-        topics = await fetchAPIWithToken(`/get/alltopicfrmlivecourseclass?courseid=${state.courseId}&subjectid=${subId}&start=-1`, batchTok, () => []);
+    let rawChapters = await fetchPaginatedItems(
+        `/api/v1/digital-courses/paid-courses/${state.courseId}/subjects/${subId}/chapters?limit=50`,
+        batchTok
+    );
+    if (!rawChapters.length) {
+        rawChapters = await fetchPaginatedItems(
+            `/api/v1/digital-courses/paid-courses/owned/${state.courseId}/subjects/${subId}/chapters?limit=50`,
+            batchTok
+        );
     }
 
     grid.innerHTML = "";
-    if (!topics.length) {
-        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is subject mein abhi koi topic uplabdh nahi hai.</div>`;
+    if (!rawChapters.length) {
+        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is subject mein abhi koi chapter uplabdh nahi hai.</div>`;
         return;
     }
 
-    topics.forEach(t => {
-        const name = (t.topic_name || t.topicname || "Topic").replace(/'/g, "");
+    rawChapters.forEach(t => {
+        const chapId = String(t.id || t.chapterId || t.topicid || "");
+        const name = (t.title || t.name || t.topic_name || "Chapter").replace(/'/g, "");
+        const count = t.lessonCount || 0;
         grid.innerHTML += `
-            <div onclick="openPaidLectures('${t.topicid}', '${name}')" class="grid-card p-5 flex justify-between items-center cursor-pointer">
-                <div>
-                    <span class="text-[10px] font-bold text-sky-700 uppercase">Topic Folder</span>
-                    <h4 class="font-black text-base text-slate-900 mt-0.5">📁 ${name}</h4>
+            <div onclick="openPaidLectures('${chapId}', '${name}')" class="grid-card p-5 flex justify-between items-center gap-3 cursor-pointer">
+                <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-2">
+                        <span class="text-[10px] font-bold text-sky-700 uppercase">Chapter Folder</span>
+                        ${count ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">${count} Classes</span>` : ""}
+                    </div>
+                    <h4 class="font-black text-base text-slate-900 mt-1">📁 ${t.title || name}</h4>
                 </div>
-                <span class="btn-watch text-xs">Classes ➔</span>
+                <span class="btn-watch text-xs shrink-0">Classes ➔</span>
             </div>`;
     });
 }
 
-async function openPaidLectures(topId, topName) {
+// =====================================================
+// LESSONS (CLASSES) — EXACT NEW API v1 ENDPOINT
+// GET /api/v1/digital-courses/paid-courses/{courseId}/subjects/{subId}/chapters/{chapId}/lessons?limit=50
+// =====================================================
+async function openPaidLectures(chapId, chapName) {
     state.view = "lectures";
-    state.topicId = topId;
-    state.topicName = topName;
+    state.topicId = String(chapId);
+    state.topicName = chapName;
     document.getElementById("crumbText").textContent = state.subjectName;
-    document.getElementById("headingText").textContent = `🎬 ${topName}`;
+    document.getElementById("headingText").textContent = `🎬 ${chapName}`;
 
     const batchTok = getCourseBoundToken(state.courseId);
     state.activeTokenObj = batchTok;
-    document.getElementById("mainGrid").innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Please waiting....</div>`;
+    document.getElementById("mainGrid").innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Classes load ho rahi hain...</div>`;
 
-    let classes = [];
-    if (batchTok && isNewServerJwt(batchTok.token)) {
-        const res = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/owned/${state.courseId}/topics/${topId}/classes?limit=50`, batchTok);
-        if (res && Array.isArray(res.items)) {
-            classes = res.items.map(c => ({
-                ...c,
-                id: String(c.id),
-                Title: c.title || c.Title || "Class Lecture",
-                date_and_time: c.scheduledAt || c.date_and_time || "",
-                thumbnail: (c.thumbnailUrl || c.thumbnail || "").replace(/\\\//g, "/"),
-                file_link: c.videoUrl || c.streamUrl || c.file_link || "",
-                pdf_link: c.pdfUrl || c.pdf_link || ""
-            }));
-        }
-    } else {
-        classes = await fetchAPIWithToken(
-            `/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${state.courseId}&subjectid=${state.subjectId}&topicid=${topId}&conceptid=1&start=0`,
-            batchTok,
-            () => []
+    let rawLessons = await fetchPaginatedItems(
+        `/api/v1/digital-courses/paid-courses/${state.courseId}/subjects/${state.subjectId}/chapters/${chapId}/lessons?limit=50`,
+        batchTok
+    );
+    if (!rawLessons.length) {
+        rawLessons = await fetchPaginatedItems(
+            `/api/v1/digital-courses/paid-courses/owned/${state.courseId}/subjects/${state.subjectId}/chapters/${chapId}/lessons?limit=50`,
+            batchTok
         );
     }
 
     document.getElementById("mainGrid").innerHTML = "";
-    renderLectureList(classes, batchTok);
-}
-
-function normalizeQualityLabel(rawLabel) {
-    const s = String(rawLabel || "").toLowerCase();
-    if (s.includes("720")) return "720p";
-    if (s.includes("480")) return "480p";
-    if (s.includes("360")) return "360p";
-    if (s.includes("240")) return "240p";
-    if (s.includes("1080")) return "1080p";
-    if (s.includes("144")) return "144p";
-    return "";
-}
-
-function extractQualitiesFromItem(item) {
-    const rawMap = {};
-    function addCandidate(rawQual, encPath, isM3u8Priority) {
-        let u = decryptAppX(encPath);
-        if (!u || !u.startsWith("http") || u.includes("playlist_eof.m3u8")) return;
-        let cleanQ = normalizeQualityLabel(rawQual);
-        if (!cleanQ) {
-            const m = u.match(/\/(720p|480p|360p|240p|144p)\//i) || u.match(/bitrate=(720|480|360|240)/i);
-            if (m) cleanQ = m[1].toLowerCase().endsWith("p") ? m[1].toLowerCase() : `${m[1]}p`;
-            else cleanQ = "720p";
-        }
-        if (!rawMap[cleanQ] || isM3u8Priority || u.includes(".m3u8")) rawMap[cleanQ] = u;
-    }
-
-    (item.encrypted_links || []).forEach(q => addCandidate(q.quality, q.path, true));
-    (item.livestream_links || []).forEach(q => addCandidate(q.quality, q.path, true));
-    (item.download_links || []).forEach(q => addCandidate(q.quality, q.path, false));
-
-    const decFile = decryptAppX(item.file_link || item.videoUrl || item.streamUrl || "");
-    if (decFile) {
-        if (decFile.startsWith("http") && !decFile.includes("playlist_eof.m3u8")) {
-            addCandidate("720p", decFile, decFile.includes(".m3u8"));
-        } else if (!decFile.startsWith("http") && decFile.length >= 10 && decFile.length <= 15) {
-            rawMap["720p"] = decFile;
-        }
-    }
-
-    const order = ["1080p", "720p", "480p", "360p", "240p", "144p"];
-    const sortedMap = {};
-    order.forEach(k => { if (rawMap[k]) sortedMap[k] = rawMap[k]; });
-    Object.keys(rawMap).forEach(k => { if (!sortedMap[k]) sortedMap[k] = rawMap[k]; });
-    return sortedMap;
+    renderLectureList(rawLessons, batchTok);
 }
 
 function renderLectureList(list, boundTokenObj) {
@@ -1567,42 +1395,115 @@ function renderLectureList(list, boundTokenObj) {
     const lectureTok = boundTokenObj || getCourseBoundToken(state.courseId);
 
     if (!list || !list.length) {
-        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is folder mein abhi koi class nahi hai.</div>`;
+        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is chapter mein abhi koi class nahi hai.</div>`;
         return;
     }
 
     list.forEach((item, i) => {
-        const key = `lec_${item.id || i}`;
+        const lid = String(item.id || i);
+        const key = `lec_${lid}`;
         state.currentLectureKeys.push(key);
 
-        const qMap = extractQualitiesFromItem(item);
-        const pdf1 = resolvePdfUrl(item.pdf_link || item.ypdf_link || item.pdfUrl, item.ypdf_link2);
-        const pdf2 = resolvePdfUrl(item.pdf_link2, item.ypdf_link2);
+        const pdfCount = Number(item.pdfCount || 0);
+        const durLabel = formatDurationLabel(item.durationSeconds);
+        const thumb = (item.thumbnailUrl || item.thumbnail || "").replace(/\\\//g, "/");
 
         state.mediaMap[key] = {
-            key, id: item.id, courseId: state.courseId, tokenObj: lectureTok,
-            title: item.Title || item.title || "Class Lecture",
-            date: item.date_and_time || "", thumb: item.thumbnail || "",
-            qualities: qMap, pdf1, pdf2
+            key: key,
+            id: lid,
+            courseId: state.courseId,
+            tokenObj: lectureTok,
+            title: item.title || item.Title || "Class Lecture",
+            durationLabel: durLabel,
+            thumb: thumb,
+            hasVideo: item.hasVideo !== false,
+            pdfCount: pdfCount,
+            accessLoaded: false,
+            qualities: {},
+            pdf1: "",
+            pdf2: ""
         };
 
         grid.innerHTML += `
             <div class="grid-card overflow-hidden flex flex-col justify-between">
                 <div>
-                    ${item.thumbnail ? `<img src="${item.thumbnail}" onerror="this.style.display='none'" class="w-full h-44 object-cover">` : ""}
+                    ${thumb ? `<img src="${thumb}" onerror="this.style.display='none'" class="w-full h-44 object-cover">` : ""}
                     <div class="p-4">
-                        <span class="px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-900 text-[10px] font-black">CLASS #${item.id || (i + 1)}</span>
-                        <h4 class="font-black text-base text-slate-900 mt-2">${item.Title || item.title}</h4>
-                        ${item.date_and_time ? `<p class="text-[11px] text-slate-500 font-semibold mt-1">🕒 ${item.date_and_time}</p>` : ""}
+                        <div class="flex justify-between items-center gap-2 flex-wrap">
+                            <span class="px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-900 text-[10px] font-black">CLASS #${lid}</span>
+                            ${durLabel ? `<span class="text-[11px] font-extrabold text-emerald-700">⏱️ ${durLabel}</span>` : ""}
+                        </div>
+                        <h4 class="font-black text-base text-slate-900 mt-2">${item.title || item.Title || "Class Lecture"}</h4>
                     </div>
                 </div>
                 <div class="p-4 pt-2 border-t border-sky-100 flex flex-wrap gap-2">
                     <button onclick="playClassInRwaPlayer('${key}')" class="btn-watch flex-1 text-xs">▶ Watch Video</button>
-                    ${pdf1 ? `<button onclick="openPdf('${key}', 1)" class="btn-pdf1 text-xs">📄 PDF 1</button>` : ""}
-                    ${pdf2 ? `<button onclick="openPdf('${key}', 2)" class="btn-pdf2 text-xs">📄 PDF 2</button>` : ""}
+                    ${pdfCount >= 1 ? `<button onclick="openPdf('${key}', 1)" class="btn-pdf1 text-xs">📄 PDF 1</button>` : ""}
+                    ${pdfCount >= 2 ? `<button onclick="openPdf('${key}', 2)" class="btn-pdf2 text-xs">📄 PDF 2</button>` : ""}
                 </div>
             </div>`;
     });
+}
+
+// =====================================================
+// LESSON ACCESS FETCHER (EXACT NEW API v1)
+// GET /api/v1/digital-courses/paid-courses/lessons/{lessonId}/access
+// =====================================================
+async function ensureLessonAccessLoaded(key) {
+    const info = state.mediaMap[key];
+    if (!info) return null;
+    if (info.accessLoaded && (Object.keys(info.qualities).length > 0 || info.pdf1)) {
+        return info;
+    }
+
+    const endpoint = `/api/v1/digital-courses/paid-courses/lessons/${info.id}/access`;
+    const primaryTok = info.tokenObj || getCourseBoundToken(info.courseId);
+
+    let accessData = await fetchNewApiJSON(endpoint, primaryTok);
+    let winningTok = primaryTok;
+
+    // Smart Fallback: Try other tokens (User + MongoDB Cloud Server) if primary token doesn't own this course
+    if (!accessData || (!accessData.video && (!accessData.pdfs || !accessData.pdfs.length))) {
+        const allToks = await getAllTokensForCourses();
+        for (const altTok of allToks) {
+            if (primaryTok && altTok.token === primaryTok.token) continue;
+            const retryData = await fetchNewApiJSON(endpoint, altTok);
+            if (retryData && (retryData.video || (Array.isArray(retryData.pdfs) && retryData.pdfs.length > 0))) {
+                accessData = retryData;
+                winningTok = altTok;
+                break;
+            }
+        }
+    }
+
+    if (accessData && typeof accessData === "object") {
+        info.tokenObj = winningTok;
+        if (info.courseId) state.courseTokenMap[info.courseId] = winningTok;
+        state.activeTokenObj = winningTok;
+
+        if (accessData.title) info.title = accessData.title;
+        if (accessData.thumbnailUrl) info.thumb = accessData.thumbnailUrl.replace(/\\\//g, "/");
+
+        if (accessData.video && accessData.video.url) {
+            const vUrl = String(accessData.video.url).replace(/\\\//g, "/").trim();
+            const qMatch = vUrl.match(/\/(1080p|720p|480p|360p|240p)\//i);
+            const qLabel = qMatch ? qMatch[1] : "Auto";
+            info.qualities[qLabel] = vUrl;
+        }
+
+        if (Array.isArray(accessData.pdfs)) {
+            if (accessData.pdfs[0] && accessData.pdfs[0].url) {
+                info.pdf1 = resolvePdfUrl(accessData.pdfs[0].url, accessData.pdfs[0].url);
+            }
+            if (accessData.pdfs[1] && accessData.pdfs[1].url) {
+                info.pdf2 = resolvePdfUrl(accessData.pdfs[1].url, accessData.pdfs[1].url);
+            }
+        }
+
+        info.accessLoaded = true;
+    }
+
+    return info;
 }
 
 // =====================================================
@@ -1613,11 +1514,6 @@ async function playClassInRwaPlayer(key) {
     const info = state.mediaMap[key];
     if (!info) return;
 
-    const targetCourseId = info.courseId || state.courseId;
-    const batchTok = info.tokenObj || getCourseBoundToken(targetCourseId);
-    state.activeTokenObj = batchTok;
-    window.ACTIVE_PLAYER_TOKEN = batchTok ? batchTok.token : "";
-
     showSlide("slidePlayer");
     const topTitle = document.getElementById("playerTopTitle");
     if (topTitle) topTitle.textContent = info.title;
@@ -1625,34 +1521,32 @@ async function playClassInRwaPlayer(key) {
     closeInlinePdfAndReset();
     renderNextClassesBelowPlayer(key);
 
+    if (typeof showLoader === "function") showLoader(true);
+
+    const loaded = await ensureLessonAccessLoaded(key);
+
     const pPdf1 = document.getElementById("playerPdf1");
     const pPdf2 = document.getElementById("playerPdf2");
-    if (pPdf1) pPdf1.classList.toggle("hidden", !info.pdf1);
-    if (pPdf2) pPdf2.classList.toggle("hidden", !info.pdf2);
+    if (pPdf1) pPdf1.classList.toggle("hidden", !(loaded && loaded.pdf1));
+    if (pPdf2) pPdf2.classList.toggle("hidden", !(loaded && loaded.pdf2));
 
     const urlInput = document.getElementById("url");
+    const validKeys = loaded
+        ? Object.keys(loaded.qualities).filter(k => loaded.qualities[k] && !loaded.qualities[k].includes("playlist_eof.m3u8"))
+        : [];
 
-    if (state.cat === "paid" && info.id && batchTok && !isNewServerJwt(batchTok.token)) {
-        const videoEndpoint = `/get/fetchVideoDetailsById?course_id=${targetCourseId}&video_id=${info.id}&ytflag=0&folder_wise_course=0&lc_app_api_url=`;
-        const fresh = await fetchAPIWithToken(videoEndpoint, batchTok, () => null);
-        if (fresh && typeof fresh === "object") {
-            info.qualities = { ...info.qualities, ...extractQualitiesFromItem(fresh) };
-            const fPdf1 = resolvePdfUrl(fresh.pdf_link || fresh.ypdf_link, fresh.ypdf_link2);
-            const fPdf2 = resolvePdfUrl(fresh.pdf_link2, fresh.ypdf_link2);
-            if (fPdf1 && !info.pdf1) { info.pdf1 = fPdf1; if (pPdf1) pPdf1.classList.remove("hidden"); }
-            if (fPdf2 && !info.pdf2) { info.pdf2 = fPdf2; if (pPdf2) pPdf2.classList.remove("hidden"); }
-        }
-    }
-
-    const validKeys = Object.keys(info.qualities).filter(k => info.qualities[k] && !info.qualities[k].includes("playlist_eof.m3u8"));
     if (validKeys.length > 0 && urlInput) {
-        const bestKey = validKeys.find(k => k === "720p") || validKeys[0];
-        urlInput.value = info.qualities[bestKey];
-        if (state.activeTokenObj) {
-            urlInput.dataset.token = state.activeTokenObj.token;
-            urlInput.dataset.userid = state.activeTokenObj.userId || "";
+        const bestKey = validKeys.find(k => k === "Auto" || k === "720p") || validKeys[0];
+        urlInput.value = loaded.qualities[bestKey];
+        if (loaded.tokenObj) {
+            urlInput.dataset.token = loaded.tokenObj.token;
+            urlInput.dataset.userid = loaded.tokenObj.userId || "";
+            window.ACTIVE_PLAYER_TOKEN = loaded.tokenObj.token;
         }
         if (typeof start === "function") start();
+    } else {
+        if (typeof showLoader === "function") showLoader(false);
+        alert("🔒 Is class ka video access nahi mila (Yeh batch aapke ya cloud accounts mein purchased nahi hai).");
     }
 }
 
@@ -1669,7 +1563,7 @@ function renderNextClassesBelowPlayer(activeKey) {
 
     if (countBadge) countBadge.textContent = `${orderedNextKeys.length} Classes`;
     if (orderedNextKeys.length === 0) {
-        grid.innerHTML = `<div class="col-span-full py-6 text-center text-xs font-bold text-slate-500">Is topic mein yeh aakhri class hai.</div>`;
+        grid.innerHTML = `<div class="col-span-full py-6 text-center text-xs font-bold text-slate-500">Is chapter mein yeh aakhri class hai.</div>`;
         return;
     }
 
@@ -1687,7 +1581,7 @@ function renderNextClassesBelowPlayer(activeKey) {
                 </div>
                 <div class="flex gap-2 mt-3 pt-2 border-t border-sky-100">
                     <button onclick="playClassInRwaPlayer('${k}')" class="btn-watch flex-1 text-xs py-2">▶ Play Next</button>
-                    ${item.pdf1 ? `<button onclick="openInlinePdfForKey('${k}', 1)" class="btn-pdf1 text-xs py-2">📄 PDF</button>` : ""}
+                    ${(item.pdf1 || item.pdfCount >= 1) ? `<button onclick="openInlinePdfForKey('${k}', 1)" class="btn-pdf1 text-xs py-2">📄 PDF</button>` : ""}
                 </div>
             </div>`;
     }).join("");
@@ -1698,21 +1592,24 @@ window.openActivePlayerPdf = function(num) {
     openInlinePdfForKey(state.activeKey, num);
 };
 
-window.openInlinePdfForKey = function(key, num) {
-    const info = state.mediaMap[key];
+window.openInlinePdfForKey = async function(key, num) {
+    const info = await ensureLessonAccessLoaded(key);
     if (!info) return;
     const u = num === 2 ? info.pdf2 : info.pdf1;
-    if (!u) return;
+    if (!u) {
+        alert("❌ Is class ka PDF link uplabdh nahi hai.");
+        return;
+    }
     state.inlinePdfUrl = u;
     document.getElementById("nextClassesBox").classList.add("hidden");
     document.getElementById("inlinePdfBox").classList.remove("hidden");
-    setInlinePdfMode("appx");
+    setInlinePdfMode("official");
 };
 
 window.setInlinePdfMode = function() {
     const frame = document.getElementById("inlinePdfFrame");
     if (!state.inlinePdfUrl || !frame) return;
-    frame.src = `https://pdfweb.classx.co.in/pdfjs-latest/web/viewer.html?file=${encodeURIComponent(state.inlinePdfUrl)}&save_flag=1&is_encrypted=0`;
+    frame.src = `${PDF_VIEWER_BASE}?url=${encodeURIComponent(state.inlinePdfUrl)}&theme=dark`;
 };
 
 window.switchBottomToNextClasses = function() { closeInlinePdfAndReset(); };
@@ -1743,7 +1640,7 @@ function changeLectureQuality(qLabel, overrideTime = 0) {
 }
 
 // =====================================================
-// TEST SERIES EXPLORER (OWNED FIRST + STOREFRONT + COMBOS)
+// TEST SERIES EXPLORER (USER + MONGODB TOKENS MERGED)
 // =====================================================
 async function openTestSeriesExplorer(mode) {
     if (!enforceCompulsoryLogin()) return;
@@ -1765,13 +1662,29 @@ async function openTestSeriesExplorer(mode) {
     document.getElementById("headingText").textContent = isPaidMode ? "🏆 Paid Test Series" : "📝 Free Test Series";
 
     const accessParam = isPaidMode ? "paid" : "free";
-    const [ownedRes, storefrontRes, extraFreeQuiz] = await Promise.all([
-        isNewServerJwt(primaryTok.token) ? fetchNewApiJSON(`/api/v1/app/me/test-series-ids`, primaryTok) : Promise.resolve(null),
+    const allTokens = await getAllTokensForCourses();
+
+    const ownedMap = {};
+    const ownedTasks = allTokens.map(async tokObj => {
+        const res = await fetchNewApiJSON(`/api/v1/app/me/test-series-ids`, tokObj);
+        if (res && Array.isArray(res.ids)) {
+            res.ids.forEach(rawId => {
+                const sid = String(rawId);
+                if (!ownedMap[sid]) {
+                    ownedMap[sid] = tokObj;
+                    state.seriesTokenMap[sid] = tokObj;
+                }
+            });
+        }
+    });
+
+    const [storefrontRes, extraFreeQuiz] = await Promise.all([
         fetchNewApiJSON(`/api/v1/storefront/test-series?kind=test_series&access=${accessParam}&limit=30`, null),
-        !isPaidMode ? fetchNewApiJSON(`/api/v1/storefront/test-series?kind=quiz&access=free&limit=30`, null) : Promise.resolve(null)
+        !isPaidMode ? fetchNewApiJSON(`/api/v1/storefront/test-series?kind=quiz&access=free&limit=30`, null) : Promise.resolve(null),
+        ...ownedTasks
     ]);
 
-    const ownedIds = (ownedRes && Array.isArray(ownedRes.ids)) ? ownedRes.ids.map(String) : [];
+    const ownedIds = Object.keys(ownedMap);
     const ownedSet = new Set(ownedIds);
 
     let combined = [
@@ -1779,7 +1692,6 @@ async function openTestSeriesExplorer(mode) {
         ...((extraFreeQuiz && Array.isArray(extraFreeQuiz.items)) ? extraFreeQuiz.items : [])
     ];
 
-    // Fetch next page if available
     if (storefrontRes && storefrontRes.nextCursor) {
         const page2 = await fetchNewApiJSON(
             `/api/v1/storefront/test-series?kind=test_series&access=${accessParam}&limit=30&cursor=${encodeURIComponent(storefrontRes.nextCursor)}`,
@@ -1788,13 +1700,12 @@ async function openTestSeriesExplorer(mode) {
         if (page2 && Array.isArray(page2.items)) combined = [...combined, ...page2.items];
     }
 
-    // In Paid mode, also fetch details of user's owned test series IDs (e.g., 1882, 2002) and place them at the TOP
     if (isPaidMode && ownedIds.length > 0) {
         const existingSet = new Set(combined.map(x => String(x.id)));
         const missingOwned = ownedIds.filter(id => !existingSet.has(id));
         if (missingOwned.length > 0) {
             const ownedDetails = await Promise.all(
-                missingOwned.map(id => fetchNewApiJSON(`/api/v1/app/test-series/${id}`, primaryTok))
+                missingOwned.map(id => fetchNewApiJSON(`/api/v1/app/test-series/${id}`, ownedMap[id] || primaryTok))
             );
             const validOwned = ownedDetails.filter(d => d && d.id);
             combined = [...validOwned, ...combined];
@@ -1805,7 +1716,7 @@ async function openTestSeriesExplorer(mode) {
     grid.innerHTML = "";
 
     if (!combined.length) {
-        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">❌ Koi test series load nahi hui. Check karein ki Cloudflare Worker mein naya worker.js deploy ho gaya hai.</div>`;
+        grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">❌ Koi test series load nahi hui.</div>`;
         return;
     }
 
@@ -1826,7 +1737,7 @@ async function openTestSeriesExplorer(mode) {
                     <div class="p-4">
                         <div class="flex justify-between items-center gap-2 flex-wrap">
                             <span class="px-2.5 py-0.5 rounded-full ${isPaidMode ? "bg-indigo-100 text-indigo-900" : "bg-teal-100 text-teal-900"} text-[10px] font-black">${badgeText}</span>
-                            ${isOwned ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">✓ OWNED</span>` : ""}
+                            ${isOwned ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">✓ UNLOCKED</span>` : ""}
                             ${ts.testCount ? `<span class="text-[10px] font-bold text-slate-500">📝 ${ts.testCount} Tests</span>` : ""}
                         </div>
                         <h3 class="font-black text-base text-slate-900 mt-2">${ts.title}</h3>
@@ -1850,11 +1761,11 @@ async function openTestSeriesSubjects(tsId, tsTitle, comboId = null) {
     const grid = document.getElementById("mainGrid");
     grid.innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Please waiting....</div>`;
 
-    const useTok = state.activeTokenObj || USER_TOKENS[0];
+    const useTok = getSeriesBoundToken(tsId);
+    state.activeTokenObj = useTok;
     const query = comboId ? `?comboId=${encodeURIComponent(comboId)}` : "";
     const detail = await fetchNewApiJSON(`/api/v1/app/test-series/${tsId}${query}`, useTok);
 
-    // 1. Combo Series (e.g. 2046 -> 2042, 2043)
     if (detail && detail.isCombo && Array.isArray(detail.comboSeries) && detail.comboSeries.length > 0) {
         state.view = "ts_combo";
         state.activeComboId = String(tsId);
@@ -1862,6 +1773,9 @@ async function openTestSeriesSubjects(tsId, tsTitle, comboId = null) {
 
         grid.innerHTML = "";
         detail.comboSeries.forEach(sub => {
+            if (state.seriesTokenMap[String(tsId)]) {
+                state.seriesTokenMap[String(sub.id)] = state.seriesTokenMap[String(tsId)];
+            }
             const subTitle = (sub.title || "Sub Series").replace(/'/g, "");
             const logo = (sub.thumbnailUrl || "https://placehold.co/600x320/4f46e5/ffffff?text=Series").replace(/\\\//g, "/");
             grid.innerHTML += `
@@ -1884,7 +1798,6 @@ async function openTestSeriesSubjects(tsId, tsTitle, comboId = null) {
         return;
     }
 
-    // 2. Folders inside Test Series
     if (detail && Array.isArray(detail.folders) && detail.folders.length > 0) {
         state.view = "ts_subjects";
         grid.innerHTML = `
@@ -1913,7 +1826,6 @@ async function openTestSeriesSubjects(tsId, tsTitle, comboId = null) {
         return;
     }
 
-    // 3. Direct Tests List
     openTestSeriesTitles(tsId, "-1", tsTitle, comboId);
 }
 
@@ -1930,19 +1842,19 @@ async function openTestSeriesTitles(tsId, subId, subName, comboId = null) {
     const grid = document.getElementById("mainGrid");
     grid.innerHTML = `<div class="col-span-full py-10 text-center font-bold text-slate-700">🔄 Tests load ho rahe hain...</div>`;
 
-    const useTok = state.activeTokenObj || USER_TOKENS[0];
+    const useTok = getSeriesBoundToken(tsId);
+    state.activeTokenObj = useTok;
     const params = new URLSearchParams({ limit: "50" });
     if (state.activeComboId) params.set("comboId", state.activeComboId);
     if (String(subId) !== "-1") params.set("folderId", String(subId));
 
-    let res = await fetchNewApiJSON(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok);
+    let rawItems = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok);
 
-    if ((!res || !Array.isArray(res.items) || res.items.length === 0) && String(subId) !== "-1") {
+    if (!rawItems.length && String(subId) !== "-1") {
         params.delete("folderId");
-        res = await fetchNewApiJSON(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok);
+        rawItems = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok);
     }
 
-    const rawItems = (res && Array.isArray(res.items)) ? res.items : [];
     const normalized = rawItems.map(t => ({
         ...t,
         id: String(t.id),
@@ -1950,8 +1862,8 @@ async function openTestSeriesTitles(tsId, subId, subName, comboId = null) {
         time: String(t.durationMinutes || t.time || 60),
         questions: t.questionCount || t.questions || 0,
         marks: t.maxMarks || t.marks || 0,
-        positive_marks: t.marksPerQuestion || 2,
-        negative_marks: t.negativeMarks || 0,
+        positive_marks: t.marksPerQuestion !== undefined ? t.marksPerQuestion : 2,
+        negative_marks: t.negativeMarks !== undefined ? t.negativeMarks : 0,
         free_flag: t.isFree ? "1" : "0",
         locked: Boolean(t.locked),
         test_series_id: String(tsId)
@@ -1971,7 +1883,7 @@ function formatCardTimeLabel(rawTime) {
 
 function renderTestTitlesGrid(list, tsId, boundTok) {
     const grid = document.getElementById("mainGrid");
-    const testTok = boundTok || state.activeTokenObj || USER_TOKENS[0];
+    const testTok = boundTok || getSeriesBoundToken(tsId);
 
     if (!list || !list.length) {
         grid.innerHTML = `<div class="col-span-full sky-card p-10 text-center font-bold text-slate-600">Is section mein abhi koi test uplabdh nahi hai.</div>`;
@@ -2005,7 +1917,7 @@ function renderTestTitlesGrid(list, tsId, boundTok) {
                         <span>❓ ${t.questions || 0} Qs</span>
                         <span>🏆 ${t.marks || 0} Marks</span>
                         ${t.isFree ? `<span class="text-emerald-600">🆓 Free</span>` : ""}
-                        ${t.locked ? `<span class="text-rose-600">🔒 Locked</span>` : ""}
+                        ${t.locked ? `<span class="text-rose-600">🔒 Locked</span>` : `<span class="text-emerald-600">🔓 Ready</span>`}
                         ${isSectional ? `<span class="text-rose-600">🔒 Sectional</span>` : ""}
                         ${hasOptional ? `<span class="text-amber-700">📝 Optional Sub</span>` : ""}
                     </div>
@@ -2023,30 +1935,71 @@ function openTestPdf(tKey) {
     if (!t || !t.resolvedPdf) return;
     state.currentPdfUrl = t.resolvedPdf;
     showSlide("slidePdf");
-    setPdfMode("appx");
+    setPdfMode("official");
 }
 
 // =====================================================
-// DELEGATE TEST LAUNCH TO TCS ENGINE (tcs-engine.js)
+// LIVE TEST LAUNCH (EXACT NEW API v1 /assessments + POST /attempts)
 // =====================================================
 async function launchCbtTest(tKey) {
     const t = state.testMap[tKey];
     if (!t) return;
 
-    const useTok = t.tokenObj || state.activeTokenObj || USER_TOKENS[0];
-    if (useTok && isNewServerJwt(useTok.token) && t.id && !t.test_questions_url) {
-        const assess = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}`, useTok);
+    const primaryTok = t.tokenObj || getSeriesBoundToken(t.seriesId);
+    const tryStartAttempt = async (tokObj) => {
+        const assess = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}`, tokObj);
         if (assess && typeof assess === "object") {
             t.title = assess.title || t.title;
             t.time = String(assess.durationMinutes || t.time || 60);
             t.questions = assess.questionCount || t.questions;
             t.marks = assess.maxMarks || t.marks;
-            if (assess.questionsUrl || assess.test_questions_url) {
-                t.test_questions_url = assess.questionsUrl || assess.test_questions_url;
+            if (assess.marksPerQuestion !== undefined) t.positive_marks = assess.marksPerQuestion;
+            if (assess.negativeMarks !== undefined) t.negative_marks = assess.negativeMarks;
+            if (Array.isArray(assess.sections)) t.apiSections = assess.sections;
+            if (assess.settings) t.apiSettings = assess.settings;
+            if (assess.locked !== undefined) t.locked = Boolean(assess.locked);
+        }
+
+        const attempt = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}/attempts`, tokObj, {
+            method: "POST",
+            body: "{}",
+            extraHeaders: { "Idempotency-Key": generateUUIDv4() }
+        });
+
+        if (attempt && attempt.questionsUrl) {
+            t.attemptId = attempt.attemptId || "";
+            t.test_questions_url = attempt.questionsUrl;
+            t.tokenObj = tokObj;
+            t.time = String(attempt.durationMinutes || t.time || 60);
+            t.questions = attempt.questionCount || t.questions;
+            t.marks = attempt.maxMarks || t.marks;
+            if (attempt.marksPerQuestion !== undefined) t.positive_marks = attempt.marksPerQuestion;
+            if (attempt.negativeMarks !== undefined) t.negative_marks = attempt.negativeMarks;
+            if (Array.isArray(attempt.sections)) t.apiSections = attempt.sections;
+            if (attempt.settings) t.apiSettings = attempt.settings;
+            return true;
+        }
+        return false;
+    };
+
+    if (t.id && !t.test_questions_url) {
+        let ok = await tryStartAttempt(primaryTok);
+
+        // Smart Fallback across MongoDB cloud tokens if locked on user account
+        if (!ok) {
+            const allToks = await getAllTokensForCourses();
+            for (const altTok of allToks) {
+                if (primaryTok && altTok.token === primaryTok.token) continue;
+                ok = await tryStartAttempt(altTok);
+                if (ok) {
+                    if (t.seriesId) state.seriesTokenMap[String(t.seriesId)] = altTok;
+                    break;
+                }
             }
         }
-        if (t.locked && !t.test_questions_url) {
-            alert("🔒 Yeh test locked hai (is account mein purchased nahi hai).");
+
+        if (!t.test_questions_url) {
+            alert("🔒 Yeh test abhi locked hai (kisi bhi connected account mein purchased nahi hai).");
             return;
         }
     }
@@ -2070,25 +2023,28 @@ function exitCbtTest() {
 }
 
 // =====================================================
-// PDF SLIDE ENGINE
+// FULL-SCREEN PDF SLIDE ENGINE (OFFICIAL DARK PDF VIEWER)
 // =====================================================
-function openPdf(key, num) {
-    const info = state.mediaMap[key];
+async function openPdf(key, num) {
+    const info = await ensureLessonAccessLoaded(key);
     if (!info) return;
     const u = num === 2 ? info.pdf2 : info.pdf1;
-    if (!u) return;
+    if (!u) {
+        alert("🔒 Is class ka PDF access nahi mila (ya PDF uplabdh nahi hai).");
+        return;
+    }
 
     const vid = document.getElementById("video");
     if (vid && !vid.paused) vid.pause();
     state.currentPdfUrl = u;
     showSlide("slidePdf");
-    setPdfMode("appx");
+    setPdfMode("official");
 }
 
 function setPdfMode() {
     const frame = document.getElementById("pdfFrame");
     if (!state.currentPdfUrl || !frame) return;
-    frame.src = `https://pdfweb.classx.co.in/pdfjs-latest/web/viewer.html?file=${encodeURIComponent(state.currentPdfUrl)}&save_flag=1&is_encrypted=0`;
+    frame.src = `${PDF_VIEWER_BASE}?url=${encodeURIComponent(state.currentPdfUrl)}&theme=dark`;
 }
 
 function closePdfSlide() {
@@ -2133,13 +2089,12 @@ function renderTokenManagerList() {
 async function addNewToken() {
     const labelInput = document.getElementById("newTokLabel").value.trim();
     const uidInput = document.getElementById("newTokUid").value.trim();
-    let token = cleanRawToken(document.getElementById("newTokValue").value);
+    const token = cleanRawToken(document.getElementById("newTokValue").value);
 
-    if (!token) return alert("Kripya JWT / Bearer Token paste karein.");
+    if (!token) return alert("Kripya naye RWA server ka Bearer Token paste karein.");
+    if (!isNewServerJwt(token)) return alert("Yeh purane TeachX server ka token hai! Naye server ka Bearer token dalein.");
 
     const userId = uidInput || extractUidFromJwt(token);
-    if (!userId) return alert("Invalid JWT Token format!");
-
     const verifiedUser = await fetchUserDetailsFromServer(token, userId);
     if (!verifiedUser) return alert("Server verification failed! Token expired ya invalid hai.");
 
@@ -2154,8 +2109,8 @@ async function addNewToken() {
     USER_TOKENS.push(newTokObj);
     USER_PROFILE = verifiedUser;
     globalPaidBatchesCache = null;
-    localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(USER_TOKENS));
-    localStorage.setItem("rwa_user_profile_v2", JSON.stringify(USER_PROFILE));
+    localStorage.setItem(STORAGE_TOKENS_KEY, JSON.stringify(USER_TOKENS));
+    localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(USER_PROFILE));
 
     sendProfileToMongoDB(verifiedUser, token, "Added via My Token Manager", "N/A");
 
@@ -2170,7 +2125,7 @@ function deleteToken(id) {
     if (USER_TOKENS.length <= 1) return;
     USER_TOKENS = USER_TOKENS.filter(t => t.id !== id);
     globalPaidBatchesCache = null;
-    localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(USER_TOKENS));
+    localStorage.setItem(STORAGE_TOKENS_KEY, JSON.stringify(USER_TOKENS));
     renderTokenManagerList();
 }
 
