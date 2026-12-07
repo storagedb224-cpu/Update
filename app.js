@@ -1,6 +1,6 @@
 // =========================================================
 // RWA SKY PORTAL - MASTER ENGINE (app.js)
-// 100% Upgraded for api-prod.rojgarwithankit.co.in (v1 API)
+// Fixed: MongoDB Cloud Server Batches + Parallel Auto-Unlock Tests
 // Worker: https://wild-surf-3c1b.miniappr22.workers.dev
 // =========================================================
 
@@ -18,7 +18,7 @@ const STORAGE_TOKENS_KEY = "rwa_user_tokens_v3";
 const STORAGE_PROFILE_KEY = "rwa_user_profile_v3";
 const STORAGE_COOKIES_KEY = "rwa_session_cookies_v3";
 
-// Auto-clear old dead TeachX v2 tokens so 530 errors never happen
+// Auto-clear old dead TeachX v2 tokens
 localStorage.removeItem("rwa_user_tokens_v2");
 localStorage.removeItem("rwa_user_profile_v2");
 
@@ -28,6 +28,7 @@ localStorage.removeItem("rwa_user_profile_v2");
 let globalPaidBatchesCache = null;
 let cachedCloudTokens = null;
 let cachedCloudTokensAt = 0;
+let lastCloudStats = { total: 0, v1Active: 0, v1Expired: 0, legacySkipped: 0 };
 let pendingOtpRequestId = "";
 let pendingOtpPhone = "";
 
@@ -76,7 +77,7 @@ function clearStoredRwaCookies() {
 }
 
 // =====================================================
-// DEVICE ID & JWT DECODER (NEW SERVER v1)
+// DEVICE ID & JWT DECODER (SAFE BASE64 PADDING)
 // =====================================================
 function generateUUIDv4() {
     if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -105,6 +106,7 @@ function cleanRawToken(tokenStr) {
         .replace(/^["']|["']$/g, "")
         .replace(/^Authorization:\s*/i, "")
         .replace(/^Bearer\s+/i, "")
+        .replace(/\s+/g, "")
         .trim();
 }
 
@@ -114,9 +116,14 @@ function decodeJwtPayload(jwtStr) {
     try {
         const parts = clean.split(".");
         if (parts.length < 2) return null;
-        const base64Url = parts[1];
-        const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-        const jsonPayload = decodeURIComponent(atob(base64).split("").map(c => {
+        let base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const pad = base64.length % 4;
+        if (pad === 2) base64 += "==";
+        else if (pad === 3) base64 += "=";
+        else if (pad === 1) return null;
+
+        const binary = atob(base64);
+        const jsonPayload = decodeURIComponent(binary.split("").map(c => {
             return "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2);
         }).join(""));
         return JSON.parse(jsonPayload);
@@ -280,8 +287,7 @@ async function fetchNewApiJSON(endpoint, tokenObj, options = {}) {
 
     if (statusBadge) {
         if (res.networkError) statusBadge.textContent = "⚠️ Worker Proxy Offline";
-        else if (res.status === 401) statusBadge.textContent = "⚠️ Session Expired (Re-Login)";
-        else if (res.status >= 500) statusBadge.textContent = `⚠️ Server Error (${res.status})`;
+        else if (res.status === 401 && useTok && !useTok.isAdmin) statusBadge.textContent = "⚠️ Session Expired (Re-Login)";
     }
     return null;
 }
@@ -304,7 +310,7 @@ async function fetchPaginatedItems(baseEndpoint, tokenObj, maxPages = 4) {
 }
 
 // =====================================================
-// MONGODB DYNAMIC TOKENS FETCH (NEW SERVER v1 TOKENS ONLY)
+// MONGODB CLOUD SERVER TOKENS FETCH (FIXED & DIAGNOSTIC)
 // =====================================================
 async function fetchTokensFromDB(force = false) {
     if (!force && cachedCloudTokens && Date.now() - cachedCloudTokensAt < 60000) {
@@ -312,28 +318,74 @@ async function fetchTokensFromDB(force = false) {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
         const res = await fetch(`${BOT_API_BASE}/api/get_tokens`, { signal: controller.signal });
         clearTimeout(timer);
         const json = await res.json();
-        if (json && json.status === "success" && Array.isArray(json.tokens)) {
-            const validList = json.tokens
-                .map(t => ({ ...t, _rawTok: cleanRawToken(t.token || t.jwt_token || "") }))
-                .filter(t => t._rawTok && isNewServerJwt(t._rawTok) && !isJwtExpired(t._rawTok))
-                .map((t, idx) => ({
-                    id: "db_tok_" + idx,
-                    label: "Cloud Server",
-                    userId: String(t.userId || t.user_id || t.id || extractUidFromJwt(t._rawTok)),
-                    token: t._rawTok,
-                    isAdmin: true
-                }));
-            cachedCloudTokens = validList;
-            cachedCloudTokensAt = Date.now();
-            return validList;
-        }
-    } catch {
+
+        const rawArr = Array.isArray(json)
+            ? json
+            : (json && Array.isArray(json.tokens)
+                ? json.tokens
+                : (json && Array.isArray(json.data) ? json.data : []));
+
+        let v1Active = 0;
+        let v1Expired = 0;
+        let legacySkipped = 0;
+        const activeList = [];
+        const expiredList = [];
+
+        rawArr.forEach((t, idx) => {
+            if (!t) return;
+            const rawTok = cleanRawToken(
+                typeof t === "string"
+                    ? t
+                    : (t.token || t.jwt_token || t.jwt || t.accessToken || t.access_token || "")
+            );
+            if (!rawTok) return;
+
+            if (!isNewServerJwt(rawTok)) {
+                legacySkipped++;
+                return;
+            }
+
+            const tokObj = {
+                id: "db_tok_" + idx,
+                label: "Cloud Server",
+                userId: String(t.userId || t.user_id || t.id || extractUidFromJwt(rawTok)),
+                token: rawTok,
+                isAdmin: true
+            };
+
+            if (isJwtExpired(rawTok)) {
+                v1Expired++;
+                expiredList.push(tokObj);
+            } else {
+                v1Active++;
+                activeList.push(tokObj);
+            }
+        });
+
+        lastCloudStats = {
+            total: rawArr.length,
+            v1Active,
+            v1Expired,
+            legacySkipped
+        };
+
+        console.log(
+            `[Cloud Server DB] Total: ${rawArr.length} | Active v1: ${v1Active} | Expired v1: ${v1Expired} | Old TeachX skipped: ${legacySkipped}`
+        );
+
+        // Active v1 tokens first; keep up to 5 latest expired v1 tokens as fallback in case of device clock skew
+        const finalList = [...activeList, ...expiredList.slice(0, 5)];
+        cachedCloudTokens = finalList;
+        cachedCloudTokensAt = Date.now();
+        return finalList;
+    } catch (e) {
         clearTimeout(timer);
+        console.warn("[Cloud Server DB] Fetch error:", e);
     }
     return cachedCloudTokens || [];
 }
@@ -343,6 +395,7 @@ async function getAllTokensForCourses(forceDb = false) {
     const all = [...USER_TOKENS, ...dbTokens];
     const unique = [];
     const seen = new Set();
+
     for (const t of all) {
         const clean = cleanRawToken(t.token);
         if (clean && isNewServerJwt(clean) && !seen.has(clean)) {
@@ -684,11 +737,6 @@ window.submitUserLogin = async function(mode) {
             return;
         }
 
-        if (isJwtExpired(rawToken)) {
-            showLoginStatus("❌ Yeh token expire ho chuka hai! Kripya 'OTP Login' karein.", "error");
-            return;
-        }
-
         const extractedUid = extractUidFromJwt(rawToken);
         showLoginStatus("🔄 Server se token verify ho raha hai...", "info");
         const userDetails = await fetchUserDetailsFromServer(rawToken, extractedUid);
@@ -968,13 +1016,13 @@ function handleGlobalBack() {
 }
 
 // =====================================================
-// BATCHES & COURSES (USER + MONGODB TOKENS MERGED)
+// BATCHES & COURSES (USER + MONGODB CLOUD SERVER MERGED)
 // =====================================================
 async function renderPaidBatches(forceRefresh = false) {
     if (!enforceCompulsoryLogin()) return;
     state.view = "batches";
     document.getElementById("subTabs").classList.add("hidden");
-    document.getElementById("crumbText").textContent = "Purchased Courses Merged (v1)";
+    document.getElementById("crumbText").textContent = "User + Cloud Server Batches";
     document.getElementById("headingText").textContent = "🎓 Purchased Paid Batches";
 
     const grid = document.getElementById("mainGrid");
@@ -985,14 +1033,28 @@ async function renderPaidBatches(forceRefresh = false) {
         return;
     }
 
-    grid.innerHTML = `<div class="col-span-full py-12 text-center font-extrabold text-slate-800">🔄 Purchased batches load ho rahe hain...</div>`;
+    grid.innerHTML = `<div class="col-span-full py-12 text-center font-extrabold text-slate-800">🔄 User & Cloud Server batches load ho rahe hain...</div>`;
 
-    let mergedCourses = [];
-    const seenIds = new Set();
-    const seenTitles = new Set();
-    const allTokensToFetch = await getAllTokensForCourses(forceRefresh);
+    const allTokensToFetch = await getAllTokensForCourses(true);
+    const mergedMap = new Map();
 
-    for (const tokObj of allTokensToFetch) {
+    const mergeCourseEntry = (entry) => {
+        const cid = String(entry.id || "").trim();
+        if (!cid) return;
+        const existing = mergedMap.get(cid);
+        if (!existing) {
+            mergedMap.set(cid, entry);
+            state.courseTokenMap[cid] = entry._boundTokenObj;
+            return;
+        }
+        // If existing entry was expired and new one (e.g. Cloud Server) is active, replace it
+        if (existing.isExpired && !entry.isExpired) {
+            mergedMap.set(cid, entry);
+            state.courseTokenMap[cid] = entry._boundTokenObj;
+        }
+    };
+
+    const fetchCoursesForSingleToken = async (tokObj) => {
         const [purchasesJson, ownedIdsJson] = await Promise.all([
             fetchNewApiJSON(`/api/v1/app/me/purchases`, tokObj),
             fetchNewApiJSON(`/api/v1/app/me/course-ids`, tokObj)
@@ -1001,24 +1063,21 @@ async function renderPaidBatches(forceRefresh = false) {
         const ownedIds = (ownedIdsJson && Array.isArray(ownedIdsJson.ids)) ? ownedIdsJson.ids.map(String) : [];
         const ownedIdSet = new Set(ownedIds);
         const items = (purchasesJson && Array.isArray(purchasesJson.items)) ? purchasesJson.items : [];
+        const tokenSeenIds = new Set();
 
-        // 1. Add courses from /me/purchases
+        const badgeLabel = tokObj.isAdmin ? "☁️ Cloud Server" : `🔑 ${tokObj.label || "My Account"}`;
+
         items.forEach(item => {
             const p = item.product;
             if (!p || p.type !== "course") return;
 
             const cid = String(p.appId || p.id || "").trim();
-            const titleKey = String(p.title || "").trim().toLowerCase();
-            if (!cid || seenIds.has(cid) || (titleKey && seenTitles.has(titleKey))) return;
+            if (!cid) return;
+            tokenSeenIds.add(cid);
+            if (p.id) tokenSeenIds.add(String(p.id));
 
-            seenIds.add(cid);
-            if (p.id) seenIds.add(String(p.id));
-            if (titleKey) seenTitles.add(titleKey);
-
-            state.courseTokenMap[cid] = tokObj;
             const isActiveOwned = ownedIdSet.size === 0 ? !item.isExpired : (ownedIdSet.has(cid) || ownedIdSet.has(String(p.id)));
-
-            mergedCourses.push({
+            mergeCourseEntry({
                 id: cid,
                 product_id: String(p.id || cid),
                 slug: p.slug || "",
@@ -1027,48 +1086,59 @@ async function renderPaidBatches(forceRefresh = false) {
                 isExpired: Boolean(item.isExpired) && !isActiveOwned,
                 expiresAt: item.expiresAt || "",
                 _boundTokenObj: tokObj,
-                _badgeText: tokObj.isAdmin ? tokObj.label : `🔑 ${tokObj.label || "My Account"}`
+                _badgeText: badgeLabel
             });
         });
 
-        // 2. Also fetch any active owned course IDs not listed in purchases
-        const missingIds = ownedIds.filter(id => !seenIds.has(id));
+        // Also fetch active owned course IDs not listed in /me/purchases
+        const missingIds = ownedIds.filter(id => !tokenSeenIds.has(id));
         if (missingIds.length > 0) {
             const extraDetails = await Promise.all(
-                missingIds.map(id => fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${id}`, tokObj))
+                missingIds.map(async id => {
+                    let c = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${id}`, tokObj);
+                    if (!c || !c.id) {
+                        c = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/owned/${id}`, tokObj);
+                    }
+                    return { id, data: c };
+                })
             );
-            extraDetails.forEach((c, idx) => {
-                if (!c || !c.id) return;
-                const cid = String(c.id).trim();
-                const titleKey = String(c.title || "").trim().toLowerCase();
-                if (seenIds.has(cid) || (titleKey && seenTitles.has(titleKey))) return;
 
-                seenIds.add(cid);
-                seenIds.add(missingIds[idx]);
-                if (titleKey) seenTitles.add(titleKey);
-
-                state.courseTokenMap[cid] = tokObj;
-                mergedCourses.push({
+            extraDetails.forEach(({ id, data }) => {
+                const cid = String((data && data.id) || id).trim();
+                mergeCourseEntry({
                     id: cid,
                     product_id: cid,
-                    slug: c.slug || "",
-                    course_name: c.title || `RWA Batch #${cid}`,
-                    exam_logo: (c.thumbnailUrl || "").replace(/\\\//g, "/"),
+                    slug: (data && data.slug) || "",
+                    course_name: (data && data.title) || `RWA Paid Batch #${cid}`,
+                    exam_logo: ((data && data.thumbnailUrl) || "").replace(/\\\//g, "/"),
                     isExpired: false,
                     expiresAt: "",
                     _boundTokenObj: tokObj,
-                    _badgeText: tokObj.isAdmin ? tokObj.label : `🔑 ${tokObj.label || "My Account"}`
+                    _badgeText: badgeLabel
                 });
             });
         }
+    };
+
+    // Process all tokens in parallel batches of 5 for fast loading
+    for (let i = 0; i < allTokensToFetch.length; i += 5) {
+        await Promise.all(allTokensToFetch.slice(i, i + 5).map(fetchCoursesForSingleToken));
     }
 
+    // Sort active batches first, expired at bottom
+    const mergedCourses = Array.from(mergedMap.values()).sort((a, b) => Number(a.isExpired) - Number(b.isExpired));
     globalPaidBatchesCache = mergedCourses;
-    grid.innerHTML = "";
 
+    const cloudCount = lastCloudStats.v1Active;
+    document.getElementById("crumbText").textContent = cloudCount > 0
+        ? `User + ${cloudCount} Cloud Server Token(s)`
+        : `User Account (${lastCloudStats.legacySkipped} Old DB Tokens Skipped)`;
+
+    grid.innerHTML = "";
     if (mergedCourses.length === 0) {
         grid.innerHTML = `<div class="col-span-full sky-card p-8 text-center font-extrabold text-slate-800">
-            ❌ Is account mein koi purchased paid batch nahi mila.<br>
+            ❌ Abhi koi active v1 paid batch nahi mila.<br>
+            <span class="text-xs font-semibold text-slate-500 mt-1 block">Cloud DB: ${lastCloudStats.v1Active} Active v1 tokens, ${lastCloudStats.legacySkipped} old TeachX tokens.</span>
             <button onclick="openExplorerSlide('free')" class="btn-watch text-xs mt-4">Browse All RWA Courses ➔</button>
         </div>`;
         return;
@@ -1093,7 +1163,7 @@ function renderBatchesGrid(mergedCourses, grid) {
                     <div class="p-4">
                         <div class="flex justify-between items-center gap-2">
                             ${statusPill}
-                            <span class="text-[10px] font-bold text-sky-700 truncate">${c._badgeText}</span>
+                            <span class="text-[10px] font-extrabold text-sky-700 truncate">${c._badgeText}</span>
                         </div>
                         <h3 class="font-black text-base text-slate-900 mt-2">${c.course_name}</h3>
                     </div>
@@ -1207,7 +1277,6 @@ async function loadCourseTab(tab) {
 
     if (tab === "subjects") {
         state.view = "subjects";
-        // Try standard /paid-courses/{id}/subjects first (works for active batches like 541), fallback to /owned/{id}/subjects (for archived batches like 205)
         let rawSubs = await fetchPaginatedItems(`/api/v1/digital-courses/paid-courses/${state.courseId}/subjects?limit=50`, batchTok);
         if (!rawSubs.length) {
             rawSubs = await fetchPaginatedItems(`/api/v1/digital-courses/paid-courses/owned/${state.courseId}/subjects?limit=50`, batchTok);
@@ -1243,7 +1312,6 @@ async function loadCourseTab(tab) {
                 </div>`;
         });
     } else if (tab === "live") {
-        // Fetch Course Details (for demoLessonId)
         const courseDetail = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${state.courseId}`, batchTok);
         grid.innerHTML = "";
         if (courseDetail && courseDetail.demoLessonId) {
@@ -1262,7 +1330,6 @@ async function loadCourseTab(tab) {
         const res = await fetchNewApiJSON(`/api/v1/app/me/courses/${state.courseId}/test-series`, batchTok);
         let items = (res && Array.isArray(res.items)) ? res.items : [];
 
-        // Also check includedTestSeries from course details if /me/courses/{id}/test-series is empty
         if (!items.length) {
             const cDetail = await fetchNewApiJSON(`/api/v1/digital-courses/paid-courses/${state.courseId}`, batchTok);
             if (cDetail && Array.isArray(cDetail.includedTestSeries)) {
@@ -1308,8 +1375,7 @@ async function loadCourseTab(tab) {
 }
 
 // =====================================================
-// CHAPTERS (TOPICS) — EXACT NEW API v1 ENDPOINT
-// GET /api/v1/digital-courses/paid-courses/{courseId}/subjects/{subId}/chapters?limit=50
+// CHAPTERS (TOPICS)
 // =====================================================
 async function openPaidTopics(subId, subName) {
     state.view = "topics";
@@ -1360,8 +1426,7 @@ async function openPaidTopics(subId, subName) {
 }
 
 // =====================================================
-// LESSONS (CLASSES) — EXACT NEW API v1 ENDPOINT
-// GET /api/v1/digital-courses/paid-courses/{courseId}/subjects/{subId}/chapters/{chapId}/lessons?limit=50
+// LESSONS (CLASSES)
 // =====================================================
 async function openPaidLectures(chapId, chapName) {
     state.view = "lectures";
@@ -1446,8 +1511,7 @@ function renderLectureList(list, boundTokenObj) {
 }
 
 // =====================================================
-// LESSON ACCESS FETCHER (EXACT NEW API v1)
-// GET /api/v1/digital-courses/paid-courses/lessons/{lessonId}/access
+// LESSON ACCESS FETCHER (WITH CLOUD SERVER AUTO-FALLBACK)
 // =====================================================
 async function ensureLessonAccessLoaded(key) {
     const info = state.mediaMap[key];
@@ -1462,17 +1526,19 @@ async function ensureLessonAccessLoaded(key) {
     let accessData = await fetchNewApiJSON(endpoint, primaryTok);
     let winningTok = primaryTok;
 
-    // Smart Fallback: Try other tokens (User + MongoDB Cloud Server) if primary token doesn't own this course
     if (!accessData || (!accessData.video && (!accessData.pdfs || !accessData.pdfs.length))) {
         const allToks = await getAllTokensForCourses();
-        for (const altTok of allToks) {
-            if (primaryTok && altTok.token === primaryTok.token) continue;
-            const retryData = await fetchNewApiJSON(endpoint, altTok);
-            if (retryData && (retryData.video || (Array.isArray(retryData.pdfs) && retryData.pdfs.length > 0))) {
-                accessData = retryData;
-                winningTok = altTok;
-                break;
-            }
+        const altToks = allToks.filter(t => !primaryTok || t.token !== primaryTok.token);
+        const results = await Promise.all(
+            altToks.map(async altTok => ({
+                tok: altTok,
+                data: await fetchNewApiJSON(endpoint, altTok)
+            }))
+        );
+        const hit = results.find(r => r.data && (r.data.video || (Array.isArray(r.data.pdfs) && r.data.pdfs.length > 0)));
+        if (hit) {
+            accessData = hit.data;
+            winningTok = hit.tok;
         }
     }
 
@@ -1546,7 +1612,7 @@ async function playClassInRwaPlayer(key) {
         if (typeof start === "function") start();
     } else {
         if (typeof showLoader === "function") showLoader(false);
-        alert("🔒 Is class ka video access nahi mila (Yeh batch aapke ya cloud accounts mein purchased nahi hai).");
+        alert("🔒 Is class ka video access nahi mila (Yeh batch aapke ya Cloud Server accounts mein purchased nahi hai).");
     }
 }
 
@@ -1640,7 +1706,7 @@ function changeLectureQuality(qLabel, overrideTime = 0) {
 }
 
 // =====================================================
-// TEST SERIES EXPLORER (USER + MONGODB TOKENS MERGED)
+// TEST SERIES EXPLORER (USER + CLOUD SERVER UNLOCKED MERGED)
 // =====================================================
 async function openTestSeriesExplorer(mode) {
     if (!enforceCompulsoryLogin()) return;
@@ -1700,6 +1766,7 @@ async function openTestSeriesExplorer(mode) {
         if (page2 && Array.isArray(page2.items)) combined = [...combined, ...page2.items];
     }
 
+    // Fetch details of owned Paid Test Series (User + Cloud Server) and put them at the TOP
     if (isPaidMode && ownedIds.length > 0) {
         const existingSet = new Set(combined.map(x => String(x.id)));
         const missingOwned = ownedIds.filter(id => !existingSet.has(id));
@@ -1710,6 +1777,8 @@ async function openTestSeriesExplorer(mode) {
             const validOwned = ownedDetails.filter(d => d && d.id);
             combined = [...validOwned, ...combined];
         }
+        // Sort owned series first
+        combined.sort((a, b) => Number(ownedSet.has(String(b.id)) || b.isOwned) - Number(ownedSet.has(String(a.id)) || a.isOwned));
     }
 
     const seen = new Set();
@@ -1727,7 +1796,9 @@ async function openTestSeriesExplorer(mode) {
 
         const title = (ts.title || "Test Series").replace(/'/g, "");
         const logo = (ts.thumbnailUrl || ts.logo || "https://placehold.co/600x320/4f46e5/ffffff?text=Test+Series").replace(/\\\//g, "/");
+        const ownerTok = ownedMap[id];
         const isOwned = Boolean(ts.isOwned) || ownedSet.has(id);
+        const ownerBadge = ownerTok && ownerTok.isAdmin ? "☁️ Cloud Server" : "✓ UNLOCKED";
         const badgeText = ts.isCombo ? `COMBO #${id}` : (isPaidMode ? `SERIES #${id}` : `FREE #${id}`);
 
         grid.innerHTML += `
@@ -1737,7 +1808,7 @@ async function openTestSeriesExplorer(mode) {
                     <div class="p-4">
                         <div class="flex justify-between items-center gap-2 flex-wrap">
                             <span class="px-2.5 py-0.5 rounded-full ${isPaidMode ? "bg-indigo-100 text-indigo-900" : "bg-teal-100 text-teal-900"} text-[10px] font-black">${badgeText}</span>
-                            ${isOwned ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">✓ UNLOCKED</span>` : ""}
+                            ${isOwned ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">${ownerBadge}</span>` : ""}
                             ${ts.testCount ? `<span class="text-[10px] font-bold text-slate-500">📝 ${ts.testCount} Tests</span>` : ""}
                         </div>
                         <h3 class="font-black text-base text-slate-900 mt-2">${ts.title}</h3>
@@ -1869,6 +1940,9 @@ async function openTestSeriesTitles(tsId, subId, subName, comboId = null) {
         test_series_id: String(tsId)
     }));
 
+    // Sort unlocked/free tests first for convenience
+    normalized.sort((a, b) => Number(a.locked) - Number(b.locked));
+
     renderTestTitlesGrid(normalized, tsId, useTok);
 }
 
@@ -1939,14 +2013,30 @@ function openTestPdf(tKey) {
 }
 
 // =====================================================
-// LIVE TEST LAUNCH (EXACT NEW API v1 /assessments + POST /attempts)
+// LIVE TEST LAUNCH (POST /attempts + RESUME + CLOUD AUTO-UNLOCK)
 // =====================================================
 async function launchCbtTest(tKey) {
     const t = state.testMap[tKey];
     if (!t) return;
 
     const primaryTok = t.tokenObj || getSeriesBoundToken(t.seriesId);
+
+    const applyAttemptPayload = (attempt, tokObj) => {
+        t.attemptId = attempt.attemptId || (t.myAttempt && t.myAttempt.attemptId) || "";
+        t.test_questions_url = attempt.questionsUrl;
+        t.tokenObj = tokObj;
+        t.time = String(attempt.durationMinutes || t.time || 60);
+        t.questions = attempt.questionCount || t.questions;
+        t.marks = attempt.maxMarks || t.marks;
+        if (attempt.marksPerQuestion !== undefined) t.positive_marks = attempt.marksPerQuestion;
+        if (attempt.negativeMarks !== undefined) t.negative_marks = attempt.negativeMarks;
+        if (Array.isArray(attempt.sections)) t.apiSections = attempt.sections;
+        if (attempt.settings) t.apiSettings = attempt.settings;
+    };
+
     const tryStartAttempt = async (tokObj) => {
+        if (!tokObj || !tokObj.token) return false;
+
         const assess = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}`, tokObj);
         if (assess && typeof assess === "object") {
             t.title = assess.title || t.title;
@@ -1960,23 +2050,20 @@ async function launchCbtTest(tKey) {
             if (assess.locked !== undefined) t.locked = Boolean(assess.locked);
         }
 
-        const attempt = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}/attempts`, tokObj, {
+        // 1. Create / Resume Attempt via POST /assessments/{id}/attempts
+        let attempt = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}/attempts`, tokObj, {
             method: "POST",
             body: "{}",
             extraHeaders: { "Idempotency-Key": generateUUIDv4() }
         });
 
+        // 2. Fallback: If an in_progress attempt already exists, fetch it directly
+        if ((!attempt || !attempt.questionsUrl) && t.myAttempt && t.myAttempt.attemptId) {
+            attempt = await fetchNewApiJSON(`/api/v1/app/attempts/${t.myAttempt.attemptId}`, tokObj);
+        }
+
         if (attempt && attempt.questionsUrl) {
-            t.attemptId = attempt.attemptId || "";
-            t.test_questions_url = attempt.questionsUrl;
-            t.tokenObj = tokObj;
-            t.time = String(attempt.durationMinutes || t.time || 60);
-            t.questions = attempt.questionCount || t.questions;
-            t.marks = attempt.maxMarks || t.marks;
-            if (attempt.marksPerQuestion !== undefined) t.positive_marks = attempt.marksPerQuestion;
-            if (attempt.negativeMarks !== undefined) t.negative_marks = attempt.negativeMarks;
-            if (Array.isArray(attempt.sections)) t.apiSections = attempt.sections;
-            if (attempt.settings) t.apiSettings = attempt.settings;
+            applyAttemptPayload(attempt, tokObj);
             return true;
         }
         return false;
@@ -1985,21 +2072,23 @@ async function launchCbtTest(tKey) {
     if (t.id && !t.test_questions_url) {
         let ok = await tryStartAttempt(primaryTok);
 
-        // Smart Fallback across MongoDB cloud tokens if locked on user account
+        // Parallel fallback across all MongoDB Cloud Server tokens
         if (!ok) {
             const allToks = await getAllTokensForCourses();
-            for (const altTok of allToks) {
-                if (primaryTok && altTok.token === primaryTok.token) continue;
-                ok = await tryStartAttempt(altTok);
-                if (ok) {
-                    if (t.seriesId) state.seriesTokenMap[String(t.seriesId)] = altTok;
-                    break;
+            const altToks = allToks.filter(x => !primaryTok || x.token !== primaryTok.token);
+            for (let i = 0; i < altToks.length && !ok; i += 4) {
+                const batch = altToks.slice(i, i + 4);
+                const results = await Promise.all(batch.map(tok => tryStartAttempt(tok)));
+                const winIdx = results.findIndex(Boolean);
+                if (winIdx >= 0) {
+                    ok = true;
+                    if (t.seriesId) state.seriesTokenMap[String(t.seriesId)] = batch[winIdx];
                 }
             }
         }
 
         if (!t.test_questions_url) {
-            alert("🔒 Yeh test abhi locked hai (kisi bhi connected account mein purchased nahi hai).");
+            alert("🔒 Yeh test naye RWA server par locked hai. Sirf Free/Demo tests ya woh Paid Test Series jo aapke ya Cloud Server ke kisi token mein purchased hon, wahi open ho sakti hain.");
             return;
         }
     }
