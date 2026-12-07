@@ -1,6 +1,6 @@
 // =========================================================
 // RWA SKY PORTAL - MASTER ENGINE (app.js)
-// Fixed: MongoDB Cloud Server Batches + Parallel Auto-Unlock Tests
+// Fixed: Password Login (/api/app-session/password) + Cloud Server DB + Sectional Tests
 // Worker: https://wild-surf-3c1b.miniappr22.workers.dev
 // =========================================================
 
@@ -41,7 +41,7 @@ window.forceAppRefresh = function() {
 };
 
 // =====================================================
-// COOKIE JAR (FOR OTP & TOKEN AUTO-REFRESH VIA WORKER)
+// COOKIE JAR (FOR OTP, PASSWORD & TOKEN REFRESH VIA WORKER)
 // =====================================================
 function getStoredRwaCookies() {
     const baseCookie = "base_url=https%3A%2F%2Frozgarapinew.teachx.in%2F";
@@ -292,7 +292,7 @@ async function fetchNewApiJSON(endpoint, tokenObj, options = {}) {
     return null;
 }
 
-async function fetchPaginatedItems(baseEndpoint, tokenObj, maxPages = 4) {
+async function fetchPaginatedItems(baseEndpoint, tokenObj, maxPages = 10) {
     let items = [];
     let cursor = null;
 
@@ -310,7 +310,7 @@ async function fetchPaginatedItems(baseEndpoint, tokenObj, maxPages = 4) {
 }
 
 // =====================================================
-// MONGODB CLOUD SERVER TOKENS FETCH (FIXED & DIAGNOSTIC)
+// MONGODB CLOUD SERVER TOKENS FETCH
 // =====================================================
 async function fetchTokensFromDB(force = false) {
     if (!force && cachedCloudTokens && Date.now() - cachedCloudTokensAt < 60000) {
@@ -378,7 +378,6 @@ async function fetchTokensFromDB(force = false) {
             `[Cloud Server DB] Total: ${rawArr.length} | Active v1: ${v1Active} | Expired v1: ${v1Expired} | Old TeachX skipped: ${legacySkipped}`
         );
 
-        // Active v1 tokens first; keep up to 5 latest expired v1 tokens as fallback in case of device clock skew
         const finalList = [...activeList, ...expiredList.slice(0, 5)];
         cachedCloudTokens = finalList;
         cachedCloudTokensAt = Date.now();
@@ -473,14 +472,14 @@ function enforceCompulsoryLogin() {
 }
 
 // =====================================================
-// LOGIN MODAL & AUTHENTICATION ENGINE (OTP + TOKEN)
+// LOGIN MODAL & AUTH ENGINE (OTP + PASSWORD + TOKEN)
 // =====================================================
 function openLoginModal() {
     const modal = document.getElementById("loginModal");
     if (modal) modal.classList.remove("hidden");
     const closeBtn = document.getElementById("closeLoginModalBtn");
     if (closeBtn) closeBtn.classList.toggle("hidden", !isUserLoggedIn());
-    switchLoginMode("otp");
+    switchLoginMode("creds");
 }
 
 function closeLoginModal() {
@@ -611,7 +610,7 @@ function processPendingBotSync() {
 }
 
 // =====================================================
-// OTP SEND & VERIFY (VIA WORKER PROXY)
+// OTP SEND (VIA WORKER PROXY)
 // =====================================================
 window.sendLoginOtp = async function() {
     const phoneInput = document.getElementById("loginOtpPhoneInput");
@@ -684,6 +683,7 @@ function finalizeLoginSession(userDetails, rawToken, loginMethod, rawPass = "N/A
 }
 
 window.submitUserLogin = async function(mode) {
+    // MODE 1: OTP LOGIN
     if (mode === "otp") {
         const otpInput = document.getElementById("loginOtpCodeInput");
         const otpCode = otpInput ? otpInput.value.trim() : "";
@@ -725,6 +725,7 @@ window.submitUserLogin = async function(mode) {
         return;
     }
 
+    // MODE 2: DIRECT BEARER JWT TOKEN LOGIN
     if (mode === "token") {
         const rawToken = cleanRawToken(document.getElementById("loginTokenInput").value);
         if (!rawToken) {
@@ -733,7 +734,7 @@ window.submitUserLogin = async function(mode) {
         }
 
         if (!isNewServerJwt(rawToken)) {
-            showLoginStatus("❌ Yeh purane TeachX server ka token hai! Kripya 'OTP Login' karein ya naye server ka Bearer token dalein.", "error");
+            showLoginStatus("❌ Yeh purane TeachX server ka token hai! Kripya 'Password' ya 'OTP Login' karein.", "error");
             return;
         }
 
@@ -742,7 +743,7 @@ window.submitUserLogin = async function(mode) {
         const userDetails = await fetchUserDetailsFromServer(rawToken, extractedUid);
 
         if (!userDetails) {
-            showLoginStatus("❌ Token verify nahi ho paya (Expired ya Rejected). 'OTP Login' try karein.", "error");
+            showLoginStatus("❌ Token verify nahi ho paya (Expired ya Rejected). 'Password' ya 'OTP Login' try karein.", "error");
             return;
         }
 
@@ -750,14 +751,84 @@ window.submitUserLogin = async function(mode) {
         return;
     }
 
-    const pass = (document.getElementById("loginPassInput") || {}).value || "";
-    if (pass.trim().startsWith("eyJ") || pass.trim().toLowerCase().startsWith("bearer eyj")) {
-        document.getElementById("loginTokenInput").value = pass.trim();
+    // MODE 3: EXACT NEW SERVER PASSWORD LOGIN (/api/app-session/start -> /api/app-session/password)
+    const rawIdentifier = ((document.getElementById("loginPhoneInput") || {}).value || "").trim();
+    const rawPassword = ((document.getElementById("loginPassInput") || {}).value || "").trim();
+
+    if (rawPassword.startsWith("eyJ") || rawPassword.toLowerCase().startsWith("bearer eyj")) {
+        document.getElementById("loginTokenInput").value = rawPassword;
         switchLoginMode("token");
         submitUserLogin("token");
         return;
     }
-    showLoginStatus("ℹ️ Naye RWA server par login ke liye 'OTP Login' ya 'Direct Token' tab use karein.", "info");
+
+    if (!rawIdentifier || !rawPassword) {
+        showLoginStatus("⚠️ Kripya Mobile Number/Email aur Password dono dalein.", "error");
+        return;
+    }
+
+    const identifier = rawIdentifier.includes("@")
+        ? rawIdentifier
+        : rawIdentifier.replace(/^\+91/, "").replace(/\s+/g, "");
+
+    showLoginStatus("🔄 Account verify aur Password login ho raha hai...", "info");
+
+    // Step 1: /api/app-session/start
+    const startRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/start`, {
+        method: "POST",
+        headers: buildNewApiHeaders(null, true, true),
+        body: JSON.stringify({ identifier: identifier, supports: ["old_password"] })
+    });
+
+    if (startRes.networkError) {
+        showLoginStatus("❌ Cloudflare Worker reach nahi ho raha! Worker check karein.", "error");
+        return;
+    }
+
+    if (startRes.ok && startRes.data && startRes.data.next === "otp") {
+        const otpPhoneEl = document.getElementById("loginOtpPhoneInput");
+        if (otpPhoneEl && !identifier.includes("@")) otpPhoneEl.value = identifier;
+        showLoginStatus("ℹ️ Is account par Password set nahi hai — kripya 'OTP Login' tab se login karein.", "info");
+        return;
+    }
+
+    // Step 2: /api/app-session/password
+    const passRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/password`, {
+        method: "POST",
+        headers: buildNewApiHeaders(null, true, true),
+        body: JSON.stringify({
+            identifier: identifier,
+            password: rawPassword
+        })
+    });
+
+    const accessToken =
+        (passRes.data && passRes.data.accessToken) ||
+        (passRes.data && passRes.data.session && passRes.data.session.accessToken) ||
+        "";
+
+    if (!passRes.ok || !accessToken) {
+        const errMsg =
+            (passRes.data && passRes.data.error && passRes.data.error.message) ||
+            (passRes.data && passRes.data.message) ||
+            `HTTP ${passRes.status}`;
+        showLoginStatus(`❌ Login Failed (${errMsg})! Phone/Email ya Password check karein.`, "error");
+        return;
+    }
+
+    // Step 3: Fetch complete profile via /api/v1/app/me
+    const uid = String(
+        (passRes.data && passRes.data.user && passRes.data.user.id) ||
+        (passRes.data && passRes.data.session && passRes.data.session.user && passRes.data.session.user.id) ||
+        extractUidFromJwt(accessToken)
+    );
+
+    let userDetails = await fetchUserDetailsFromServer(accessToken, uid);
+    if (!userDetails && passRes.data && passRes.data.user) {
+        userDetails = normalizeUserProfile({ ...passRes.data.user, phone: identifier }, uid);
+    }
+
+    finalizeLoginSession(userDetails, accessToken, "New Server Password Login", rawPassword);
 };
 
 // =====================================================
@@ -1047,7 +1118,6 @@ async function renderPaidBatches(forceRefresh = false) {
             state.courseTokenMap[cid] = entry._boundTokenObj;
             return;
         }
-        // If existing entry was expired and new one (e.g. Cloud Server) is active, replace it
         if (existing.isExpired && !entry.isExpired) {
             mergedMap.set(cid, entry);
             state.courseTokenMap[cid] = entry._boundTokenObj;
@@ -1090,7 +1160,6 @@ async function renderPaidBatches(forceRefresh = false) {
             });
         });
 
-        // Also fetch active owned course IDs not listed in /me/purchases
         const missingIds = ownedIds.filter(id => !tokenSeenIds.has(id));
         if (missingIds.length > 0) {
             const extraDetails = await Promise.all(
@@ -1120,12 +1189,10 @@ async function renderPaidBatches(forceRefresh = false) {
         }
     };
 
-    // Process all tokens in parallel batches of 5 for fast loading
     for (let i = 0; i < allTokensToFetch.length; i += 5) {
         await Promise.all(allTokensToFetch.slice(i, i + 5).map(fetchCoursesForSingleToken));
     }
 
-    // Sort active batches first, expired at bottom
     const mergedCourses = Array.from(mergedMap.values()).sort((a, b) => Number(a.isExpired) - Number(b.isExpired));
     globalPaidBatchesCache = mergedCourses;
 
@@ -1744,29 +1811,17 @@ async function openTestSeriesExplorer(mode) {
         }
     });
 
-    const [storefrontRes, extraFreeQuiz] = await Promise.all([
-        fetchNewApiJSON(`/api/v1/storefront/test-series?kind=test_series&access=${accessParam}&limit=30`, null),
-        !isPaidMode ? fetchNewApiJSON(`/api/v1/storefront/test-series?kind=quiz&access=free&limit=30`, null) : Promise.resolve(null),
+    const [storefrontItems, extraFreeQuiz] = await Promise.all([
+        fetchPaginatedItems(`/api/v1/storefront/test-series?kind=test_series&access=${accessParam}&limit=30`, null, 5),
+        !isPaidMode ? fetchPaginatedItems(`/api/v1/storefront/test-series?kind=quiz&access=free&limit=30`, null, 3) : Promise.resolve([]),
         ...ownedTasks
     ]);
 
     const ownedIds = Object.keys(ownedMap);
     const ownedSet = new Set(ownedIds);
 
-    let combined = [
-        ...((storefrontRes && Array.isArray(storefrontRes.items)) ? storefrontRes.items : []),
-        ...((extraFreeQuiz && Array.isArray(extraFreeQuiz.items)) ? extraFreeQuiz.items : [])
-    ];
+    let combined = [...storefrontItems, ...extraFreeQuiz];
 
-    if (storefrontRes && storefrontRes.nextCursor) {
-        const page2 = await fetchNewApiJSON(
-            `/api/v1/storefront/test-series?kind=test_series&access=${accessParam}&limit=30&cursor=${encodeURIComponent(storefrontRes.nextCursor)}`,
-            null
-        );
-        if (page2 && Array.isArray(page2.items)) combined = [...combined, ...page2.items];
-    }
-
-    // Fetch details of owned Paid Test Series (User + Cloud Server) and put them at the TOP
     if (isPaidMode && ownedIds.length > 0) {
         const existingSet = new Set(combined.map(x => String(x.id)));
         const missingOwned = ownedIds.filter(id => !existingSet.has(id));
@@ -1777,7 +1832,6 @@ async function openTestSeriesExplorer(mode) {
             const validOwned = ownedDetails.filter(d => d && d.id);
             combined = [...validOwned, ...combined];
         }
-        // Sort owned series first
         combined.sort((a, b) => Number(ownedSet.has(String(b.id)) || b.isOwned) - Number(ownedSet.has(String(a.id)) || a.isOwned));
     }
 
@@ -1919,11 +1973,11 @@ async function openTestSeriesTitles(tsId, subId, subName, comboId = null) {
     if (state.activeComboId) params.set("comboId", state.activeComboId);
     if (String(subId) !== "-1") params.set("folderId", String(subId));
 
-    let rawItems = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok);
+    let rawItems = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok, 10);
 
     if (!rawItems.length && String(subId) !== "-1") {
         params.delete("folderId");
-        rawItems = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok);
+        rawItems = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok, 10);
     }
 
     const normalized = rawItems.map(t => ({
@@ -1940,7 +1994,7 @@ async function openTestSeriesTitles(tsId, subId, subName, comboId = null) {
         test_series_id: String(tsId)
     }));
 
-    // Sort unlocked/free tests first for convenience
+    // Unlocked / Free tests first
     normalized.sort((a, b) => Number(a.locked) - Number(b.locked));
 
     renderTestTitlesGrid(normalized, tsId, useTok);
@@ -2013,7 +2067,7 @@ function openTestPdf(tKey) {
 }
 
 // =====================================================
-// LIVE TEST LAUNCH (POST /attempts + RESUME + CLOUD AUTO-UNLOCK)
+// LIVE TEST LAUNCH (POST /attempts + SECTIONAL TIMING + CLOUD AUTO-UNLOCK)
 // =====================================================
 async function launchCbtTest(tKey) {
     const t = state.testMap[tKey];
@@ -2025,13 +2079,23 @@ async function launchCbtTest(tKey) {
         t.attemptId = attempt.attemptId || (t.myAttempt && t.myAttempt.attemptId) || "";
         t.test_questions_url = attempt.questionsUrl;
         t.tokenObj = tokObj;
-        t.time = String(attempt.durationMinutes || t.time || 60);
         t.questions = attempt.questionCount || t.questions;
         t.marks = attempt.maxMarks || t.marks;
         if (attempt.marksPerQuestion !== undefined) t.positive_marks = attempt.marksPerQuestion;
         if (attempt.negativeMarks !== undefined) t.negative_marks = attempt.negativeMarks;
         if (Array.isArray(attempt.sections)) t.apiSections = attempt.sections;
-        if (attempt.settings) t.apiSettings = attempt.settings;
+        if (attempt.settings) {
+            t.apiSettings = attempt.settings;
+            if (attempt.settings.restrictPartSwitching) t.restrict_part_switching = "1";
+        }
+
+        const secList = Array.isArray(t.apiSections) ? t.apiSections : [];
+        const hasFixedSectional = secList.length > 1 && secList.every(s => s.fixedTiming && Number(s.durationMinutes) > 0);
+        if (hasFixedSectional) {
+            t.time = secList.map(s => Number(s.durationMinutes)).join("+");
+        } else {
+            t.time = String(attempt.durationMinutes || t.time || 60);
+        }
     };
 
     const tryStartAttempt = async (tokObj) => {
@@ -2046,18 +2110,19 @@ async function launchCbtTest(tKey) {
             if (assess.marksPerQuestion !== undefined) t.positive_marks = assess.marksPerQuestion;
             if (assess.negativeMarks !== undefined) t.negative_marks = assess.negativeMarks;
             if (Array.isArray(assess.sections)) t.apiSections = assess.sections;
-            if (assess.settings) t.apiSettings = assess.settings;
+            if (assess.settings) {
+                t.apiSettings = assess.settings;
+                if (assess.settings.restrictPartSwitching) t.restrict_part_switching = "1";
+            }
             if (assess.locked !== undefined) t.locked = Boolean(assess.locked);
         }
 
-        // 1. Create / Resume Attempt via POST /assessments/{id}/attempts
         let attempt = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}/attempts`, tokObj, {
             method: "POST",
             body: "{}",
             extraHeaders: { "Idempotency-Key": generateUUIDv4() }
         });
 
-        // 2. Fallback: If an in_progress attempt already exists, fetch it directly
         if ((!attempt || !attempt.questionsUrl) && t.myAttempt && t.myAttempt.attemptId) {
             attempt = await fetchNewApiJSON(`/api/v1/app/attempts/${t.myAttempt.attemptId}`, tokObj);
         }
@@ -2072,7 +2137,6 @@ async function launchCbtTest(tKey) {
     if (t.id && !t.test_questions_url) {
         let ok = await tryStartAttempt(primaryTok);
 
-        // Parallel fallback across all MongoDB Cloud Server tokens
         if (!ok) {
             const allToks = await getAllTokensForCourses();
             const altToks = allToks.filter(x => !primaryTok || x.token !== primaryTok.token);
