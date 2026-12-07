@@ -1,6 +1,6 @@
 // =========================================================
 // RWA SKY PORTAL - EXACT TCS CBT MOCK TEST ENGINE (tcs-engine.js)
-// Upgraded for RWA v1 API (.bin Questions JSON + cmsSectionId + 0 Neg Marks)
+// Upgraded: Exact API Section Order, Fixed Sectional Timing, Zero Neg Marks & .bin Proxy
 // =========================================================
 
 (function injectExactTcsStyles() {
@@ -474,14 +474,17 @@ window.launchTcsCbtEngine = async function(tKey) {
         }
     }
 
-    // Map exact sections from new server API (cmsSectionId & id -> title)
+    // Map exact sections, order & durations from New Server API (cmsSectionId -> title + order + duration)
     let externalSecMap = {};
     if (Array.isArray(t.apiSections)) {
-        t.apiSections.forEach(s => {
+        t.apiSections.forEach((s, idx) => {
             const entry = {
                 name: s.title || s.name || "",
                 isOptional: Boolean(s.optional || s.is_optional),
-                optGroup: s.optionalGroup || "A"
+                optGroup: s.optionalGroup || "A",
+                order: idx,
+                durationMinutes: Number(s.durationMinutes) || 0,
+                fixedTiming: Boolean(s.fixedTiming)
             };
             if (s.cmsSectionId) externalSecMap[String(s.cmsSectionId)] = entry;
             if (s.id) externalSecMap[String(s.id)] = entry;
@@ -543,7 +546,10 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
             isExplicitOptional: Boolean(ext.isOptional || secObj.isExplicitOptional),
             isLangSubject: isLangSubject,
             isOptional: false,
-            optGroup: ext.optGroup || "A"
+            optGroup: ext.optGroup || "A",
+            apiOrder: ext.order !== undefined ? ext.order : 999,
+            durationMinutes: ext.durationMinutes || 0,
+            fixedTiming: Boolean(ext.fixedTiming)
         });
     });
 
@@ -583,11 +589,17 @@ function prepareAllSectionsAndRenderStart(externalSecMap) {
 
     const fixedSecs = parsedSections
         .filter(s => !s.isOptional)
-        .sort((a, b) => (fixedOrderPriority[a.name] || 99) - (fixedOrderPriority[b.name] || 99));
+        .sort((a, b) => {
+            if (a.apiOrder !== b.apiOrder) return a.apiOrder - b.apiOrder;
+            return (fixedOrderPriority[a.name] || 99) - (fixedOrderPriority[b.name] || 99);
+        });
 
     const optionalSecs = parsedSections
         .filter(s => s.isOptional)
-        .sort((a, b) => (optionalOrderPriority[a.name] || 99) - (optionalOrderPriority[b.name] || 99));
+        .sort((a, b) => {
+            if (a.apiOrder !== b.apiOrder) return a.apiOrder - b.apiOrder;
+            return (optionalOrderPriority[a.name] || 99) - (optionalOrderPriority[b.name] || 99);
+        });
 
     tcsState.allParsedSections = [...fixedSecs, ...optionalSecs];
 
@@ -607,13 +619,14 @@ function renderStartScreenUI() {
     let html = `<div class="tcs-sec-heading">📚 Subjects in this Test:</div>`;
 
     fixedSecs.forEach(sec => {
+        const durTag = sec.fixedTiming && sec.durationMinutes > 0 ? ` • ${sec.durationMinutes}m` : "";
         html += `
             <div class="tcs-sub-row fixed-sub">
                 <div class="tcs-sub-left">
                     <span style="font-size:16px;">✅</span>
                     <span>${sec.name}</span>
                 </div>
-                <span class="tcs-sub-pill">${sec.questions.length} Qs</span>
+                <span class="tcs-sub-pill">${sec.questions.length} Qs${durTag}</span>
             </div>`;
     });
 
@@ -662,9 +675,12 @@ function renderStartScreenUI() {
     }
 
     const rawTimeStr = String(t.time || "60").trim();
+    const hasSectional = rawTimeStr.includes("+") || (activeSecs.length > 1 && activeSecs.every(s => s.fixedTiming && s.durationMinutes > 0));
     let totalMins = 60;
     if (rawTimeStr.includes("+")) {
         totalMins = rawTimeStr.split("+").reduce((acc, v) => acc + (parseInt(v.trim()) || 0), 0);
+    } else if (hasSectional) {
+        totalMins = activeSecs.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0);
     } else {
         totalMins = parseInt(rawTimeStr) || 60;
     }
@@ -674,6 +690,7 @@ function renderStartScreenUI() {
         statsBox.innerHTML = `
             <div class="start-info"><span>Total Questions:</span> <span id="stat-qs">${totalActiveQs}</span></div>
             <div class="start-info"><span>Total Time:</span> <span id="stat-time">${totalMins} mins</span></div>
+            <div class="start-info"><span>Timing Mode:</span> <span id="stat-mode">${hasSectional ? "Sectional Timing" : "Overall Timing"}</span></div>
             <div class="start-info"><span>Maximum Marks:</span> <span id="stat-marks">${Math.round(totalActiveMarks)}</span></div>
             <div class="start-info"><span>Marking Scheme:</span> <span id="stat-marking">+${samplePos} / -${sampleNeg}</span></div>
         `;
@@ -714,6 +731,8 @@ window.startTest = function() {
         return {
             secId: sec.secId,
             name: sec.name,
+            durationMinutes: sec.durationMinutes || 0,
+            fixedTiming: Boolean(sec.fixedTiming),
             questions: mappedQs
         };
     });
@@ -724,7 +743,14 @@ window.startTest = function() {
     tcsState.activeSectionIndex = 0;
 
     const tStr = String(t.time || "60").trim();
-    if (tStr.includes("+")) {
+    const hasPerSecFixed = tcsState.activeSections.length > 1 && tcsState.activeSections.every(s => s.fixedTiming && s.durationMinutes > 0);
+
+    if (hasPerSecFixed) {
+        tcsState.isSectionalTiming = true;
+        tcsState.sectionTimeAllocated = tcsState.activeSections.map(s => Number(s.durationMinutes) * 60);
+        tcsState.sectionSecondsLeft = [...tcsState.sectionTimeAllocated];
+        tcsState.secondsLeft = tcsState.sectionSecondsLeft[0];
+    } else if (tStr.includes("+")) {
         const parts = tStr.split("+").map(n => (parseInt(n.trim()) || 15) * 60);
         tcsState.isSectionalTiming = true;
         tcsState.sectionTimeAllocated = tcsState.activeSections.map((_, i) => parts[i] || parts[0] || 900);
