@@ -1,8 +1,8 @@
 // =========================================================
 // RWA ULTIMATE ASMANI SKY OTT PLAYER ENGINE (player.js)
 // =========================================================
-const PROXY = "https://proplayer.allswbatch22.workers.dev/stream?url=";
-const SEGMENT = "https://proplayer.allswbatch22.workers.dev/proxy?url=";
+const PROXY = "https://wild-surf-3c1b.miniappr22.workers.dev/stream?url=";
+const SEGMENT = "https://wild-surf-3c1b.miniappr22.workers.dev/proxy?url=";
 
 const v = document.getElementById("video");
 const input = document.getElementById("url");
