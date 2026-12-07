@@ -4,7 +4,7 @@
 // =========================================================
 
 const BOT_API_BASE = "https://rwaweb-hp11.onrender.com";
-const WORKER_BASE = "wild-surf-3c1b.miniappr22.workers.dev";
+const WORKER_BASE = "https://wild-surf-3c1b.miniappr22.workers.dev";
 const WORKER_API_PROXY = `${WORKER_BASE}/api?url=`;
 const WORKER_RAW_PROXY = `${WORKER_BASE}/proxy?url=`;
 
